@@ -1,0 +1,21 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, createPublicKey, sign } from "node:crypto";
+import { validateArtifact, validateManifest } from "../deploy/windows/maintenance-core.mjs";
+
+const [archive, sequenceText, version, output] = process.argv.slice(2);
+if (!archive || !sequenceText || !version || !output) throw Error("Usage: node scripts/sign-windows-release.mjs <kit.zip> <sequence> <version> <output-directory>");
+const key = fs.readFileSync(new URL("../deploy/windows/private/maintenance-signing.pem", import.meta.url));
+const pin = fs.readFileSync(new URL("../deploy/windows/maintenance-release.pub.pem", import.meta.url));
+if (!createPublicKey(key).equals(createPublicKey(pin))) throw Error("Local signing key differs from the pinned release key");
+const bytes = fs.readFileSync(archive);
+const sequence = Number(sequenceText);
+const sha256 = createHash("sha256").update(bytes).digest("hex");
+const manifest = {schemaVersion:1,product:"codexremote-windows",sequence,version,artifact:`codexremote-windows-${sequence}-${sha256.slice(0,12)}.zip`,bytes:bytes.length,sha256};
+const content = Buffer.from(JSON.stringify(manifest));
+const envelope = Buffer.from(JSON.stringify({signed:content.toString("base64"),signature:sign(null,content,key).toString("base64")})+"\n");
+validateArtifact(validateManifest(envelope,pin),bytes);
+fs.mkdirSync(output,{recursive:true});
+fs.writeFileSync(path.join(output,manifest.artifact),bytes,{flag:"wx"});
+fs.writeFileSync(path.join(output,"latest.json"),envelope,{flag:"wx"});
+console.log(JSON.stringify(manifest));

@@ -15,6 +15,7 @@ const bridge = new AppServerBridge({
   codexArgs: config.codexArgs,
   env: buildCodexEnvironment(config.codexHome),
   expectedCodexHome: config.codexHome,
+  websocketUrl: config.appServerWsUrl,
 });
 const desktopIpc = new DesktopIpcBridge(
   config.desktopIpc,
@@ -44,6 +45,10 @@ async function handleHttp(request: IncomingMessage, response: ServerResponse): P
       desktopIpc: desktopIpc.ready,
       desktopIpcSupported: desktopIpc.supported,
       desktopIpcReady: desktopIpc.ready,
+      appServerTransport: bridge.sharedOwnerMode ? "shared-websocket" : "stdio",
+      sharedDirectControl: config.sharedDirectControl === true,
+      windowsMaintenance: gateway.windowsMaintenanceStatus(),
+      windowsReleaseSequence: Number(process.env.CMR_WINDOWS_RELEASE_SEQUENCE || 0),
     }));
     return;
   }

@@ -5,21 +5,20 @@ import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from './Icons';
 
 interface NewThreadSheetProps {
   models: ModelOption[];
-  defaultModel: string;
   onClose: () => void;
   onStart: (cwd: string, model?: string, modelProvider?: string) => boolean;
 }
 
-export function NewThreadSheet({ models, defaultModel, onClose, onStart }: NewThreadSheetProps) {
+export function NewThreadSheet({ models, onClose, onStart }: NewThreadSheetProps) {
   const [cwd, setCwd] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [model, setModel] = useState(defaultModel);
+  const [model, setModel] = useState('');
   const [modelProvider, setModelProvider] = useState('');
   const [error, setError] = useState('');
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!isAbsoluteHostPath(cwd.trim())) {
+    if (cwd.trim() && !isAbsoluteHostPath(cwd.trim())) {
       setError('请输入电脑上的绝对路径');
       return;
     }
@@ -32,13 +31,14 @@ export function NewThreadSheet({ models, defaultModel, onClose, onStart }: NewTh
       <section className="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="new-thread-title" onClick={(event) => event.stopPropagation()}>
         <div className="sheet-handle" />
         <div className="sheet-title-row">
-          <div><p className="eyebrow">新任务</p><h2 id="new-thread-title">选择工作目录</h2></div>
+          <div><p className="eyebrow">新任务</p><h2 id="new-thread-title">创建会话</h2></div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="关闭"><CloseIcon /></button>
         </div>
         <form className="new-thread-form" onSubmit={submit}>
           <label>
-            <span>电脑工作目录</span>
-            <input value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder="D:/path/to/project 或 /home/lee/project" autoCapitalize="none" autoCorrect="off" />
+            <span>电脑工作目录（可选）</span>
+            <input value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder="留空使用桌面端未选择项目时的默认目录" autoCapitalize="none" autoCorrect="off" />
+            <small>留空时，在当前电脑的 Documents/Codex 下创建独立会话目录。</small>
           </label>
           <button className="advanced-toggle" type="button" onClick={() => setShowAdvanced((value) => !value)}>
             <span>模型高级设置</span>{showAdvanced ? <ChevronUpIcon /> : <ChevronDownIcon />}

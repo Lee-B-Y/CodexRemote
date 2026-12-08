@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { RemoteMessage, RemoteThread } from '../types/protocol';
+import { ChevronDownIcon } from './Icons';
 import { Markdown } from './Markdown';
 
 type UnknownRecord = Record<string, unknown>;
@@ -106,7 +107,7 @@ export function ConversationContextPanel({ thread, messages }: { thread: RemoteT
           <strong>目标 / TODO</strong>
           <small>{summary}</small>
         </span>
-        <span className="context-chevron" aria-hidden="true">⌄</span>
+        <span className="context-chevron" aria-hidden="true"><ChevronDownIcon /></span>
       </button>
       {expanded && (
         <div className="context-content">

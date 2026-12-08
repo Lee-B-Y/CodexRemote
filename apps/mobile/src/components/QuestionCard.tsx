@@ -1,11 +1,12 @@
 import {useState} from 'react';
 import type {QuestionReply,UserInputRequest} from '../types/protocol';
 import {collectQuestionAnswers} from '../lib/userInput';
+import {CheckIcon} from './Icons';
 import './question-card.css';
 
 export function HistoryQuestionReply({replies}:{replies:QuestionReply[]}){
   return <div className="question-history" aria-label="已回答的问题">
-    <span className="question-status">已回答</span>
+    <span className="question-status"><CheckIcon />已回答</span>
     {replies.map(reply=><section className="question-history-item" key={reply.questionItemId}>
       <p className="question-history-title">{reply.question}</p>
       <p className="question-history-answer">{reply.answer}</p>

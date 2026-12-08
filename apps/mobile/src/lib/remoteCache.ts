@@ -1,5 +1,6 @@
 import type { RemoteMessage, RemoteThread } from '../types/protocol';
 import { parseQuestionReply } from './userInput';
+import { orderThreadMessages } from './messageOrder';
 
 export interface CachedHistoryState {
   nextCursor: string | null;
@@ -19,13 +20,14 @@ export interface RemoteCacheSnapshot {
   threads: RemoteThread[];
   messagesByThread: Record<string, RemoteMessage[]>;
   historyByThread: Record<string, CachedHistoryState>;
+  lastViewedAtByThread?: Record<string, number>;
 }
 
 const DB_NAME = 'codex-mobile-remote-cache';
 const STORE_NAME = 'snapshots';
 const FALLBACK_PREFIX = 'codex-mobile.remote-cache.v4.';
 const FALLBACK_ROOT_PREFIX = 'codex-mobile.remote-cache.';
-const MAX_THREADS_WITH_MESSAGES = 24;
+export const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_MESSAGES_PER_THREAD = 500;
 
 export function cacheScope(serverUrl: string, token: string): string {
@@ -44,7 +46,9 @@ export function messagesForThread(threadId: string, messages: RemoteMessage[]): 
 
 export function sanitizeMessagesByThread(messagesByThread: Record<string, RemoteMessage[]>): Record<string, RemoteMessage[]> {
   return Object.fromEntries(
-    Object.entries(messagesByThread).map(([threadId, messages]) => [threadId, messagesForThread(threadId, messages).map(message => {
+    Object.entries(messagesByThread).map(([threadId, messages]) => [threadId, orderThreadMessages([...new Map(
+      messagesForThread(threadId, messages).map(message => [message.id, message]),
+    ).values()]).map(message => {
       if (message.role !== 'user' || message.questionReplies) return message;
       const reply = parseQuestionReply(message.content);
       return reply ? { ...message, content: reply.content, questionReplies: reply.replies } : message;
@@ -56,20 +60,23 @@ export function sanitizeRemoteCache(snapshot: RemoteCacheSnapshot): RemoteCacheS
   return { ...snapshot, messagesByThread: sanitizeMessagesByThread(snapshot.messagesByThread) };
 }
 
-export function compactCache(snapshot: RemoteCacheSnapshot): RemoteCacheSnapshot {
-  const sanitized = sanitizeRemoteCache(snapshot);
-  const newestThreadIds = sanitized.threads
-    .slice()
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, MAX_THREADS_WITH_MESSAGES)
-    .map((thread) => thread.id);
-  if (sanitized.selectedThreadId && !newestThreadIds.includes(sanitized.selectedThreadId)) {
-    newestThreadIds.unshift(sanitized.selectedThreadId);
-  }
-  const allowed = new Set(newestThreadIds);
+export function expireRemoteCache(snapshot:RemoteCacheSnapshot,now=Date.now()):RemoteCacheSnapshot{
+  const sanitized=sanitizeRemoteCache(snapshot);
+  // Old versions did not record views. Give their existing cache one bounded migration window.
+  const views=snapshot.lastViewedAtByThread??Object.fromEntries(
+    [...new Set([...Object.keys(snapshot.messagesByThread),...Object.keys(snapshot.historyByThread),...(snapshot.selectedThreadId?[snapshot.selectedThreadId]:[])])]
+      .map(id=>[id,snapshot.savedAt]));
+  const retained=Object.fromEntries(Object.entries(views).filter(([,at])=>Number.isFinite(at)&&at>0&&now-at<=SESSION_RETENTION_MS)
+    .map(([id,at])=>[id,Math.min(at,now)]));
+  const keep=<T,>(entries:Record<string,T>)=>Object.fromEntries(Object.entries(entries).filter(([id])=>Object.hasOwn(retained,id)));
+  return {...sanitized,lastViewedAtByThread:retained,messagesByThread:keep(sanitized.messagesByThread),historyByThread:keep(sanitized.historyByThread),
+    selectedThreadId:snapshot.selectedThreadId&&Object.hasOwn(retained,snapshot.selectedThreadId)?snapshot.selectedThreadId:null};
+}
+
+export function compactCache(snapshot: RemoteCacheSnapshot,now=Date.now()): RemoteCacheSnapshot {
+  const sanitized = expireRemoteCache(snapshot,now);
   const messagesByThread: Record<string, RemoteMessage[]> = {};
   for (const [threadId, messages] of Object.entries(sanitized.messagesByThread)) {
-    if (!allowed.has(threadId)) continue;
     messagesByThread[threadId] = messages
       // Reasoning shown in TransientActivity is turn-scoped live state. Persisting a
       // streaming summary lets a long-running task revive hours-old activity after an
@@ -78,10 +85,7 @@ export function compactCache(snapshot: RemoteCacheSnapshot): RemoteCacheSnapshot
       .slice(-MAX_MESSAGES_PER_THREAD)
       .map(({ detail: _detail, ...message }) => message);
   }
-  const historyByThread = Object.fromEntries(
-    Object.entries(sanitized.historyByThread).filter(([threadId]) => allowed.has(threadId)),
-  );
-  return { ...sanitized, messagesByThread, historyByThread };
+  return { ...sanitized, messagesByThread };
 }
 
 export async function loadRemoteCache(scope: string): Promise<RemoteCacheSnapshot | null> {
@@ -93,7 +97,11 @@ export async function loadRemoteCache(scope: string): Promise<RemoteCacheSnapsho
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       });
-      return validSnapshot(value) ? sanitizeRemoteCache(value) : null;
+      database.close();
+      if(!validSnapshot(value))return null;
+      const cleaned=compactCache(value);
+      await saveRemoteCache(scope,cleaned);
+      return cleaned;
     }
   } catch {
     // Fall back to localStorage below.
@@ -101,10 +109,45 @@ export async function loadRemoteCache(scope: string): Promise<RemoteCacheSnapsho
   try {
     const raw = globalThis.localStorage?.getItem(`${FALLBACK_PREFIX}${scope}`);
     const value: unknown = raw ? JSON.parse(raw) : null;
-    return validSnapshot(value) ? sanitizeRemoteCache(value) : null;
+    if(!validSnapshot(value))return null;
+    const cleaned=compactCache(value);
+    await saveRemoteCache(scope,cleaned);
+    return cleaned;
   } catch {
     return null;
   }
+}
+
+/** Sweep old endpoint/token scopes too, without touching the active in-memory scope. */
+export async function pruneStoredRemoteCaches(exceptScope?:string,now=Date.now()):Promise<void>{
+  try{
+    const database=await openDatabase();
+    if(database){
+      try{await new Promise<void>((resolve,reject)=>{
+        const tx=database.transaction(STORE_NAME,'readwrite');
+        const request=tx.objectStore(STORE_NAME).openCursor();
+        request.onsuccess=()=>{
+          const cursor=request.result;if(!cursor)return;
+          if(cursor.key!==exceptScope&&validSnapshot(cursor.value))cursor.update(compactCache(cursor.value,now));
+          cursor.continue();
+        };
+        tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+      });}finally{database.close();}
+    }
+  }catch{ /* A storage failure cannot prevent reconnecting to the host. */ }
+  try{
+    const storage=globalThis.localStorage;
+    if(!storage)return;
+    const keys=Array.from({length:storage.length},(_,index)=>storage.key(index)).filter((key):key is string=>!!key&&key.startsWith(FALLBACK_ROOT_PREFIX));
+    for(const key of keys){
+      if(exceptScope&&key===FALLBACK_PREFIX+exceptScope)continue;
+      try{
+        const value:unknown=JSON.parse(storage.getItem(key)??'null');
+        if(validSnapshot(value))storage.setItem(key,JSON.stringify(compactCache(value,now)));
+        else storage.removeItem(key);
+      }catch{storage.removeItem(key);}
+    }
+  }catch{ /* Best effort; retry next foreground/startup. */ }
 }
 
 export async function clearRemoteCache(scope?: string): Promise<void> {
@@ -154,6 +197,7 @@ export async function saveRemoteCache(scope: string, snapshot: RemoteCacheSnapsh
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);
       });
+      database.close();
       return;
     }
   } catch {

@@ -310,6 +310,8 @@ Desktop canonical projection:  msg_... / call_... / UUID
 - 不保证自动出现在正在运行的 Desktop GUI 侧边栏；
 - 不自动继承 GUI renderer 在 `thread/start` 时注入的 Dynamic Tools；但 Host 现在可通过已配置的 `node_repl` MCP 与随包 Computer Use runtime，为 app-server 任务提供原生 Computer Use。技能文件本身仍不等价于工具，必须同时满足 MCP ready、Node module 路径正确和 `mcpServerOpenaiFormElicitation: true`。
 
+Lee 的 Windows 适配（Desktop 26.1111 / CLI 0.169）另走明确的接管流程：独立创建进程用正式命名 API 持久化空会话，确认进程退出后，通过注册的 `codex://threads/<id>` 路由让 Desktop 恢复，再等待真实 owner snapshot。它使用既有打开路由，并未发现或伪造 GUI create-thread IPC。接管后才通过 Desktop 发送首轮；失败不回退辅助执行。此流程会在桌面打开该会话，具体实现与验证见 `LEE-DEPLOYMENT.md` 的 2026-11-19 修复记录。
+
 需要同时满足“GUI 可见”和“GUI 插件工具可用”的测试任务，必须从 Desktop GUI 创建；在发现新的 Desktop IPC create-thread 接口前，Host 不能把 app-server 新任务伪装成 GUI 新任务。
 ## 9. Computer Use 审批 follower 回传（2026-07-26 实测）
 

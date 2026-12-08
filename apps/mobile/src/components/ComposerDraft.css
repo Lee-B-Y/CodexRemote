@@ -1,0 +1,59 @@
+.composer-draft-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 7px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.composer-draft-status.is-error {
+  color: var(--red);
+}
+
+.composer-draft-status span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.composer-draft-status button,
+.composer-draft-actions button {
+  width: auto;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.composer-draft-status button {
+  flex-shrink: 0;
+}
+
+.composer-draft-warning {
+  margin: 0 2px 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--amber-line);
+  border-left: 3.5px solid var(--amber);
+  border-radius: 12px;
+  background: var(--amber-soft);
+  color: var(--amber-ink);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.composer-draft-warning p {
+  margin: 0 0 9px;
+}
+
+.composer-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}

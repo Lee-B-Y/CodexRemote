@@ -20,6 +20,28 @@ function summary(index: number): ThreadSummary {
 }
 
 describe("incremental synchronization", () => {
+  it("accepts the refreshed runtime status without discarding a cached prompt timestamp", () => {
+    const index = new ThreadIndexStore();
+    const thread = summary(1);
+    index.replace([{ ...thread, lastPromptAt: 100, status: { type: "active" } }]);
+
+    index.replace([{ ...thread, status: { type: "idle" } }]);
+
+    expect(index.snapshot()).toMatchObject([{ lastPromptAt: 100, status: { type: "idle" } }]);
+  });
+
+  it("retains a running state received while fetching the thread list", () => {
+    const index = new ThreadIndexStore();
+    const thread = { ...summary(1), status: { type: "idle" } };
+    index.replace([thread]);
+    const versionBeforeFetch = index.currentVersion;
+    index.patch(thread.id, { status: { type: "active" } });
+
+    index.replace([{ ...thread, updatedAt: thread.updatedAt + 1 }], versionBeforeFetch);
+
+    expect(index.snapshot()).toMatchObject([{ status: { type: "active" } }]);
+  });
+
   it("reduces a 1000-task reconnect to one changed summary", () => {
     const index = new ThreadIndexStore();
     index.replace(Array.from({ length: 1_000 }, (_, item) => summary(item)));

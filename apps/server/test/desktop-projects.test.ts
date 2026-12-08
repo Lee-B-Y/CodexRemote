@@ -20,9 +20,9 @@ describe('readDesktopProjects', () => {
   it('preserves Desktop names, Windows roots and saved order, exposing only whitelisted fields', async () => {
     const home = await stateHome({
       'local-projects': {
-        archive: { id: 'archive', name: 'Archive', rootPaths: ['D:\\work\\Archive'], privateNotes: 'private' },
-        cloud: { id: 'cloud', name: '示例服务', rootPaths: ['D:\\work\\demo-api'] },
-        robot: { id: 'robot', name: '示例机器人', rootPaths: ['E:\\robot-demo'] },
+        vestige: { id: 'vestige', name: 'Vestige', rootPaths: ['D:\\MayEverying\\Vestige'], privateNotes: 'private' },
+        cloud: { id: 'cloud', name: '阿里云', rootPaths: ['D:\\MayEverying\\sub2api'] },
+        robot: { id: 'robot', name: '陪伴机器人', rootPaths: ['E:\\roboduck'] },
       },
       'project-order': ['robot', 'cloud', 'missing', 'robot'],
       'thread-project-assignments': {},
@@ -32,16 +32,16 @@ describe('readDesktopProjects', () => {
     const original = await readFile(join(home, '.codex-global-state.json'), 'utf8');
 
     expect(await readDesktopProjects(home)).toEqual({ available: true, projects: [
-      { id: 'robot', name: '示例机器人', rootPaths: ['E:\\robot-demo'], threadIds: [] },
-      { id: 'cloud', name: '示例服务', rootPaths: ['D:\\work\\demo-api'], threadIds: [] },
-      { id: 'archive', name: 'Archive', rootPaths: ['D:\\work\\Archive'], threadIds: [] },
+      { id: 'robot', name: '陪伴机器人', rootPaths: ['E:\\roboduck'], threadIds: [] },
+      { id: 'cloud', name: '阿里云', rootPaths: ['D:\\MayEverying\\sub2api'], threadIds: [] },
+      { id: 'vestige', name: 'Vestige', rootPaths: ['D:\\MayEverying\\Vestige'], threadIds: [] },
     ] });
     expect(await readFile(join(home, '.codex-global-state.json'), 'utf8')).toBe(original);
   });
 
   it('uses explicit local assignments and lets projectless override stale assignments', async () => {
     const home = await stateHome({
-      'local-projects': { cloud: { id: 'cloud', name: '示例服务', rootPaths: ['D:\\work'] } },
+      'local-projects': { cloud: { id: 'cloud', name: '阿里云', rootPaths: ['D:\\work'] } },
       'thread-project-assignments': {
         assigned: { projectKind: 'local', projectId: 'cloud' },
         projectless: { projectKind: 'local', projectId: 'cloud' },
@@ -53,7 +53,7 @@ describe('readDesktopProjects', () => {
     });
 
     expect(await readDesktopProjects(home)).toEqual({ available: true, projects: [
-      { id: 'cloud', name: '示例服务', rootPaths: ['D:\\work'], threadIds: ['assigned'] },
+      { id: 'cloud', name: '阿里云', rootPaths: ['D:\\work'], threadIds: ['assigned'] },
     ] });
   });
 

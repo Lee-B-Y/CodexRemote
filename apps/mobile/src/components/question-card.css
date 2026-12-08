@@ -1,9 +1,278 @@
-.user-question-card,.question-history{min-width:0;max-width:100%;border:1px solid #dedfd9;border-radius:18px;padding:18px;background:#fff;overflow-wrap:anywhere}
-.user-question-card{margin:18px 0}.user-question-card header h3{margin:8px 0 18px;font-size:17px;line-height:1.5}
-.question-status{display:inline-flex;border-radius:8px;background:#edf5ef;color:#26734a;font-size:12px;font-weight:600;padding:4px 8px}
-.user-question-card fieldset{min-width:0;border:0;margin:0 0 18px;padding:0}.user-question-card legend{padding:0;margin-bottom:12px;font-size:16px;font-weight:600;line-height:1.6}
-.question-options{display:grid;gap:8px}.question-option{display:flex;align-items:flex-start;gap:10px;min-width:0;border:1px solid #e0e2dc;border-radius:12px;padding:12px;cursor:pointer;line-height:1.5}
-.question-option.is-selected{border-color:#4e8968;background:#f0f7f2}.question-option input{width:20px;height:20px;min-width:20px;max-width:20px;padding:0;margin:2px 0 0;flex:0 0 20px;accent-color:#26734a;appearance:auto}.question-option span{min-width:0;flex:1 1 0}.question-option strong{font-size:14px;font-weight:500}.question-option small{display:block;margin-top:4px;color:#73796e;font-size:12px}
-.question-custom{display:grid;gap:8px;margin-top:12px;color:#697164;font-size:13px}.question-custom textarea,.question-custom>input{width:100%;box-sizing:border-box;min-width:0;border:1px solid #d9ddd4;border-radius:10px;padding:11px;background:#fafbf8;color:#20241e;font:inherit;resize:vertical;line-height:1.6}
-.question-description{margin:8px 0;color:#757b70;font-size:13px;line-height:1.6}.question-error{color:#a24236;font-size:13px;line-height:1.6}.question-submit{width:100%;border:0;border-radius:12px;background:#222b24;color:#fff;padding:13px 16px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}.question-submit:disabled{opacity:.4;cursor:default}
-.question-history{background:#f5f7f2}.question-history-item+.question-history-item{border-top:1px solid #dee4d9;margin-top:14px;padding-top:14px}.question-history-title{color:#70796a;font-size:13px;margin:12px 0 7px;line-height:1.6;white-space:pre-wrap}.question-history-answer{color:#252d20;margin:0;font-size:15px;line-height:1.7;white-space:pre-wrap}
+/* ==========================================================================
+   Pending Agent Question Card (Interactive Forest-Emerald Action Surface)
+   & Historical Answered Question Card (Calm Settled-Sage Receipt)
+   ========================================================================== */
+
+.user-question-card,
+.question-history {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Active Pending Question Card */
+.user-question-card {
+  margin: 16px 0 20px;
+  padding: 18px 16px 16px;
+  border: 1px solid var(--green-line, #c4e3d0);
+  border-top: 3.5px solid var(--green, #1d7a4c);
+  border-radius: 18px;
+  background: var(--surface, #ffffff);
+  box-shadow: 0 10px 30px rgba(20, 74, 46, 0.08), 0 1px 3px rgba(20, 74, 46, 0.05);
+}
+
+.user-question-card header {
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-soft, #f0efe9);
+}
+
+.user-question-card header h3 {
+  margin: 9px 0 0;
+  color: var(--text, #1a1a18);
+  font-size: 16.5px;
+  font-weight: 680;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+}
+
+.question-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  background: var(--green-soft, #ecf7f1);
+  border: 1px solid var(--green-line, #c4e3d0);
+  color: var(--green-ink, #155937);
+  font-size: 11.5px;
+  font-weight: 640;
+  padding: 3px 10px;
+  line-height: 1.4;
+}
+
+.user-question-card .question-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green, #1d7a4c);
+  box-shadow: 0 0 0 2.5px rgba(29, 122, 76, 0.2);
+}
+
+.question-history .question-status {
+  background: #e5f0e8;
+  border-color: #cde0d2;
+  color: #275b3e;
+}
+
+.question-history .question-status svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.3;
+}
+
+.user-question-card fieldset {
+  min-width: 0;
+  border: 0;
+  margin: 0 0 18px;
+  padding: 0;
+}
+
+.user-question-card fieldset + fieldset {
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft, #f0efe9);
+}
+
+.user-question-card legend {
+  padding: 0;
+  margin-bottom: 10px;
+  color: var(--text, #1a1a18);
+  font-size: 15px;
+  font-weight: 640;
+  line-height: 1.55;
+}
+
+.question-options {
+  display: grid;
+  gap: 9px;
+}
+
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  min-height: 50px;
+  border: 1px solid var(--line, #e5e4de);
+  border-radius: 13px;
+  padding: 12px 14px;
+  background: var(--surface-subtle, #f8f8f5);
+  cursor: pointer;
+  line-height: 1.5;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.question-option:active {
+  background: var(--surface-pressed, #ecece6);
+}
+
+.question-option.is-selected {
+  border-color: var(--green, #1d7a4c);
+  background: var(--green-soft, #ecf7f1);
+  box-shadow: 0 0 0 1px rgba(29, 122, 76, 0.18);
+}
+
+/* Strictly lock radio/checkbox geometry so global input rules can never squash option labels */
+.question-option input {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  max-width: 20px;
+  padding: 0;
+  margin: 2px 0 0;
+  flex: 0 0 20px;
+  accent-color: var(--green, #1d7a4c);
+  appearance: auto;
+}
+
+.question-option span {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.question-option strong {
+  display: block;
+  color: var(--text, #1a1a18);
+  font-size: 14.5px;
+  font-weight: 580;
+  line-height: 1.45;
+}
+
+.question-option.is-selected strong {
+  color: var(--green-ink, #155937);
+}
+
+.question-option small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted, #6e6e67);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.question-custom {
+  display: grid;
+  gap: 7px;
+  margin-top: 13px;
+  color: var(--text-secondary, #52524c);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.question-custom textarea,
+.question-custom > input {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  border: 1px solid var(--line-strong, #cfcec6);
+  border-radius: 12px;
+  padding: 11px 13px;
+  background: var(--surface-subtle, #f8f8f5);
+  color: var(--text, #1a1a18);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 400;
+  resize: vertical;
+  line-height: 1.58;
+}
+
+.question-custom textarea:focus,
+.question-custom > input:focus {
+  border-color: var(--green, #1d7a4c);
+  background: var(--surface, #ffffff);
+  box-shadow: 0 0 0 3px rgba(29, 122, 76, 0.12);
+}
+
+.question-description {
+  margin: 0 0 11px;
+  color: var(--muted, #6e6e67);
+  font-size: 13px;
+  line-height: 1.58;
+}
+
+.question-error {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--red-line, #f0c9c6);
+  border-radius: 10px;
+  background: var(--red-soft, #fff3f2);
+  color: var(--red-ink, #8f1d17);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.question-submit {
+  width: 100%;
+  min-height: 48px;
+  border: 0;
+  border-radius: 13px;
+  background: #17271f;
+  color: #ffffff;
+  padding: 12px 16px;
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 640;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+}
+
+.question-submit:active:not(:disabled) {
+  background: #0d1812;
+  transform: scale(0.985);
+}
+
+.question-submit:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+/* Historical Answered Question Card (Calm, Settled Receipt) */
+.question-history {
+  border: 1px solid #d7e4da;
+  border-radius: 14px;
+  padding: 14px 15px;
+  background: #f4f8f5;
+}
+
+.question-history + .markdown-content,
+.question-history + p {
+  margin-top: 12px;
+}
+
+.question-history-item + .question-history-item {
+  border-top: 1px solid #dce7df;
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+.question-history-title {
+  color: #5b6a5e;
+  font-size: 12.5px;
+  font-weight: 540;
+  margin: 10px 0 6px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.question-history-answer {
+  margin: 0;
+  padding: 8px 11px;
+  border-left: 2.5px solid #4d8a67;
+  border-radius: 0 9px 9px 0;
+  background: #ffffff;
+  color: #1c261f;
+  font-size: 14.5px;
+  font-weight: 560;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}

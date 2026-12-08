@@ -4,6 +4,7 @@ import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix } from "node:path";
 import { createConnection, type Socket } from "node:net";
+import { openWindowsDesktopThread } from "./desktop-thread-launcher.js";
 
 interface IpcFrame {
   type?: string;
@@ -153,6 +154,7 @@ export class DesktopIpcBridge extends EventEmitter {
     private readonly enabled: boolean,
     private readonly socketPath = defaultDesktopIpcEndpoint(),
     private readonly platform: NodeJS.Platform = process.platform,
+    private readonly openDesktopThread = openWindowsDesktopThread,
   ) {
     super();
   }
@@ -163,6 +165,20 @@ export class DesktopIpcBridge extends EventEmitter {
 
   get supported(): boolean {
     return this.enabled && !this.disposed;
+  }
+
+  get canAdopt(): boolean { return this.supported && this.platform === "win32"; }
+
+  async adoptConversation(conversationId: string, timeoutMs = 15_000): Promise<DesktopConversation | null> {
+    if (!this.canAdopt || !this.ready) throw new Error("Desktop IPC is not ready for thread handoff.");
+    const current = this.conversations.get(conversationId);
+    if (current && this.hasOwner(conversationId)) return current;
+    // Mark intent before opening: IPC loss must never enable helper fallback.
+    this.desktopOwnedIds.add(conversationId);
+    this.follows.set(conversationId, { conversationId, hostId: "local" });
+    this.announceFollow(conversationId);
+    await this.openDesktopThread(conversationId);
+    return this.followConversation(conversationId, "local", timeoutMs);
   }
 
   async start(): Promise<void> {
@@ -728,13 +744,15 @@ export class DesktopIpcBridge extends EventEmitter {
       const hostId = stringField(frame.params.hostId) ?? "local";
       if (!conversationId || frame.sourceClientId === this.clientId) return;
       if (frame.params.following === true) {
-        this.desktopOwnedIds.add(conversationId);
+        const alreadyFollowing = this.follows.has(conversationId);
         this.follows.set(conversationId, {
           ...(this.follows.get(conversationId) ?? { conversationId, hostId }),
           conversationId,
           hostId,
         });
-        this.announceFollow(conversationId);
+        // Other Bridge clients are followers too. Re-announcing every echo
+        // creates a feedback loop, and a follower is not proof of a writer.
+        if (!alreadyFollowing) this.announceFollow(conversationId);
       } else if (frame.params.following === false) {
         const target = this.follows.get(conversationId);
         if (target && target.ownerClientId === frame.sourceClientId) {

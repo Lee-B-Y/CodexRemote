@@ -1,4 +1,4 @@
-param([ValidateSet('bridge','tunnel')][string]$Role)
+param([ValidateSet('bridge','tunnel','appserver')][string]$Role)
 $ErrorActionPreference='Stop'
 $settings=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'private\settings.json') -Raw | ConvertFrom-Json
 $failures=0

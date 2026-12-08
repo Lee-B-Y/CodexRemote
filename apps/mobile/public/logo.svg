@@ -1,4 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Codex Remote">
-  <rect x="4" y="4" width="56" height="56" rx="16" fill="#20201f"/>
-  <path fill="#fff" fill-rule="evenodd" d="M19 16h16c9 0 14 4.5 14 12 0 5.3-2.6 9.1-7.4 10.9L51 49h-10l-8-9h-5v9h-9V16Zm9 8v9h7c3.2 0 5-1.6 5-4.5S38.2 24 35 24h-7Z"/>
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272725"/>
+      <stop offset="100%" stop-color="#141413"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#bg)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="15.25" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+  <path fill="#fafaf7" fill-rule="evenodd" d="M20 17h15.2c8.2 0 13 4.2 13 11.2 0 4.8-2.3 8.3-6.6 10l8.4 9.8h-9.2l-7.4-8.8H28v8.8h-8V17Zm8 7v8.2h6.8c3 0 4.8-1.4 4.8-4.1S37.8 24 34.8 24H28Z"/>
+  <circle cx="46.5" cy="46.5" r="3.5" fill="#2ea86a"/>
 </svg>

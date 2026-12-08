@@ -4,6 +4,13 @@ import { describe, expect, it } from "vitest";
 import { buildCodexEnvironment, loadConfig } from "../src/config.js";
 
 describe("loadConfig", () => {
+  it("allows only loopback shared-owner WebSocket URLs and leaves stdio as the default", () => {
+    expect(loadConfig({ CMR_TOKEN: "a".repeat(32) }).appServerWsUrl).toBeUndefined();
+    expect(loadConfig({ CMR_TOKEN: "a".repeat(32), CMR_APP_SERVER_WS_URL: "ws://127.0.0.1:8999" }).appServerWsUrl).toBe("ws://127.0.0.1:8999/");
+    expect(loadConfig({ CMR_TOKEN: "a".repeat(32), CMR_APP_SERVER_WS_URL: "ws://[::1]:8999/" }).appServerWsUrl).toBe("ws://[::1]:8999/");
+    for (const url of ["ws://192.168.0.2:8999", "wss://localhost:8999", "ws://example.com:8999", "ws://user:secret@127.0.0.1:8999", "ws://127.0.0.1:8999/?secret=x", "ws://127.0.0.1:8999/#x", "not-a-url"])
+      expect(() => loadConfig({ CMR_TOKEN: "a".repeat(32), CMR_APP_SERVER_WS_URL: url })).toThrow(/loopback/);
+  });
   it("requires a sufficiently long token", () => {
     expect(() => loadConfig({ CMR_TOKEN: "short" })).toThrow(/at least 32/);
   });

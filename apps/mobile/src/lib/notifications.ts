@@ -11,6 +11,13 @@ const APPROVAL_SOUND = 'codex_approval.wav';
 const INPUT_SOUND = 'codex_input.wav';
 let initializationPromise: Promise<boolean> | null = null;
 
+export interface NotificationContext {
+  deviceScope?: string;
+  isCurrent?: () => boolean;
+}
+const isCurrent = (context: NotificationContext) => context.isCurrent?.() !== false;
+const scopedKey = (key: string, context: NotificationContext) => context.deviceScope ? `${context.deviceScope}:${key}` : key;
+
 function notificationId(value: string): number {
   let hash = 0;
   for (let index = 0; index < value.length; index += 1) hash = ((hash << 5) - hash + value.charCodeAt(index)) | 0;
@@ -75,15 +82,16 @@ export async function notifyTurnFinished(options: {
   status: string;
   durationMs?: number;
   eventId?: string;
-}): Promise<boolean> {
-  if (!(await initializeNotifications())) return false;
+} & NotificationContext): Promise<boolean> {
+  if (!isCurrent(options) || !(await initializeNotifications()) || !isCurrent(options)) return false;
   const status = options.status.toLowerCase();
   const title = status === 'failed' ? 'Codex 执行失败' : status === 'interrupted' ? 'Codex 已中断' : 'Codex 已完成';
   const duration = options.durationMs != null ? ` · ${formatDuration(options.durationMs)}` : '';
-  const id = notificationId(`turn:${options.threadId}:${options.eventId ?? 'latest'}`);
+  const id = notificationId(scopedKey(`turn:${options.threadId}:${options.eventId ?? 'latest'}`, options));
   if (Capacitor.isNativePlatform()) {
     try {
       await CodexBackground.notifyCompletion({
+        deviceScope: options.deviceScope,
         threadId: options.threadId,
         title,
         text: `${options.threadTitle}${duration}`,
@@ -95,6 +103,7 @@ export async function notifyTurnFinished(options: {
       // Fall back to Capacitor LocalNotifications.
     }
   }
+  if (!isCurrent(options)) return false;
   try {
     await LocalNotifications.schedule({
       notifications: [{
@@ -103,9 +112,10 @@ export async function notifyTurnFinished(options: {
         body: `${options.threadTitle}${duration}`,
         channelId: COMPLETION_CHANNEL,
         sound: COMPLETION_SOUND,
-        extra: { type: 'turn', threadId: options.threadId },
+        extra: { type: 'turn', threadId: options.threadId, deviceScope: options.deviceScope },
       }],
     });
+    if (!isCurrent(options)) { await cancelNotificationById(id, options.deviceScope); return false; }
     return true;
   } catch {
     return false;
@@ -116,43 +126,47 @@ export async function notifyCompactionFailed(options: {
   threadId: string;
   threadTitle: string;
   message: string;
-}): Promise<boolean> {
-  if (!(await initializeNotifications())) return false;
+} & NotificationContext): Promise<boolean> {
+  if (!isCurrent(options) || !(await initializeNotifications()) || !isCurrent(options)) return false;
   const title = 'Codex 上下文压缩失败';
   const body = `${options.threadTitle} · ${options.message}`;
   if (Capacitor.isNativePlatform()) {
     try {
       await CodexBackground.notifyCompletion({
+        deviceScope: options.deviceScope,
         threadId: options.threadId,
         title,
         text: body,
         action: 'openThread',
+        notificationId: notificationId(scopedKey(`compaction:${options.threadId}`, options)),
       });
       return true;
     } catch {
       // Fall back to Capacitor LocalNotifications.
     }
   }
+  if (!isCurrent(options)) return false;
   try {
     await LocalNotifications.schedule({
       notifications: [{
-        id: notificationId(`compaction:${options.threadId}`),
+        id: notificationId(scopedKey(`compaction:${options.threadId}`, options)),
         title,
         body,
         largeBody: options.message,
         channelId: COMPLETION_CHANNEL,
         sound: COMPLETION_SOUND,
-        extra: { type: 'compaction-failed', threadId: options.threadId },
+        extra: { type: 'compaction-failed', threadId: options.threadId, deviceScope: options.deviceScope },
       }],
     });
+    if (!isCurrent(options)) { await cancelNotificationById(notificationId(scopedKey(`compaction:${options.threadId}`, options)), options.deviceScope); return false; }
     return true;
   } catch {
     return false;
   }
 }
 
-export async function notifyApprovalRequested(approval: WireApprovalRequest): Promise<boolean> {
-  if (!(await initializeNotifications())) return false;
+export async function notifyApprovalRequested(approval: WireApprovalRequest, context: NotificationContext = {}): Promise<boolean> {
+  if (!isCurrent(context) || !(await initializeNotifications()) || !isCurrent(context)) return false;
   const title = approval.method.includes('mcpServer/elicitation')
     ? 'Codex 等待 Computer Use 确认'
     : approval.method.includes('fileChange')
@@ -161,10 +175,11 @@ export async function notifyApprovalRequested(approval: WireApprovalRequest): Pr
         ? 'Codex 请求额外权限'
         : 'Codex 等待命令确认';
   const body = approval.command || approval.reason || approval.detail || '打开 App 查看详情并确认。';
-  const id = notificationId(`approval:${String(approval.requestId)}`);
+  const id = notificationId(scopedKey(`approval:${String(approval.requestId)}`, context));
   if (Capacitor.isNativePlatform()) {
     try {
       await CodexBackground.notifyApproval({
+        deviceScope: context.deviceScope,
         threadId: approval.threadId || 'global',
         title,
         text: body,
@@ -176,6 +191,7 @@ export async function notifyApprovalRequested(approval: WireApprovalRequest): Pr
       // Fall back to Capacitor LocalNotifications.
     }
   }
+  if (!isCurrent(context)) return false;
   try {
     await LocalNotifications.schedule({
       notifications: [{
@@ -185,9 +201,10 @@ export async function notifyApprovalRequested(approval: WireApprovalRequest): Pr
         largeBody: approval.detail || approval.command,
         channelId: APPROVAL_CHANNEL,
         sound: APPROVAL_SOUND,
-        extra: { type: 'approval', requestId: String(approval.requestId), threadId: approval.threadId },
+        extra: { type: 'approval', requestId: String(approval.requestId), threadId: approval.threadId, deviceScope: context.deviceScope },
       }],
     });
+    if (!isCurrent(context)) { await cancelNotificationById(id, context.deviceScope); return false; }
     return true;
   } catch {
     return false;
@@ -198,14 +215,15 @@ export async function notifyThreadAttention(options: {
   threadId: string;
   threadTitle: string;
   kind: 'approval' | 'input';
-}): Promise<boolean> {
-  if (!(await initializeNotifications())) return false;
-  const id = notificationId(`attention:${options.kind}:${options.threadId}`);
+} & NotificationContext): Promise<boolean> {
+  if (!isCurrent(options) || !(await initializeNotifications()) || !isCurrent(options)) return false;
+  const id = notificationId(scopedKey(`attention:${options.kind}:${options.threadId}`, options));
   const title = options.kind === 'input' ? 'Codex 等待你的输入' : 'Codex 等待审批';
   const body = `${options.threadTitle} · 打开 App 继续处理。`;
   if (Capacitor.isNativePlatform()) {
     try {
       await CodexBackground.notifyApproval({
+        deviceScope: options.deviceScope,
         threadId: options.threadId,
         title,
         text: body,
@@ -218,6 +236,7 @@ export async function notifyThreadAttention(options: {
       // Fall back to Capacitor LocalNotifications.
     }
   }
+  if (!isCurrent(options)) return false;
   try {
     await LocalNotifications.schedule({
       notifications: [{
@@ -226,27 +245,28 @@ export async function notifyThreadAttention(options: {
         body,
         channelId: options.kind === 'input' ? INPUT_CHANNEL : APPROVAL_CHANNEL,
         sound: options.kind === 'input' ? INPUT_SOUND : APPROVAL_SOUND,
-        extra: { type: `attention-${options.kind}`, threadId: options.threadId },
+        extra: { type: `attention-${options.kind}`, threadId: options.threadId, deviceScope: options.deviceScope },
       }],
     });
+    if (!isCurrent(options)) { await cancelNotificationById(id, options.deviceScope); return false; }
     return true;
   } catch {
     return false;
   }
 }
 
-export async function cancelApprovalNotification(requestId: string | number): Promise<void> {
-  await cancelNotificationById(notificationId(`approval:${String(requestId)}`));
+export async function cancelApprovalNotification(requestId: string | number, deviceScope?: string): Promise<void> {
+  await cancelNotificationById(notificationId(scopedKey(`approval:${String(requestId)}`, {deviceScope})), deviceScope);
 }
 
-export async function cancelThreadAttentionNotification(threadId: string, kind: 'approval' | 'input'): Promise<void> {
-  await cancelNotificationById(notificationId(`attention:${kind}:${threadId}`));
+export async function cancelThreadAttentionNotification(threadId: string, kind: 'approval' | 'input', deviceScope?: string): Promise<void> {
+  await cancelNotificationById(notificationId(scopedKey(`attention:${kind}:${threadId}`, {deviceScope})), deviceScope);
 }
 
-async function cancelNotificationById(id: number): Promise<void> {
+async function cancelNotificationById(id: number, deviceScope?: string): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
   try {
-    await CodexBackground.cancelNotification({ notificationId: id });
+    await CodexBackground.cancelNotification({ notificationId: id, deviceScope });
     return;
   } catch {
     // Continue with the LocalNotifications fallback only when the native path failed.

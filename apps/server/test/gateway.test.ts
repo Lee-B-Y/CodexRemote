@@ -47,6 +47,7 @@ describe("Desktop live turn projection", () => {
 
 class FakeBridge extends EventEmitter {
   ready = true;
+  requestHandler?: (method: string, params: unknown) => Promise<unknown>;
   calls: Array<{ method: string; params: unknown }> = [];
   responses: Array<{ id: string | number; result: unknown }> = [];
   errors: unknown[] = [];
@@ -56,8 +57,15 @@ class FakeBridge extends EventEmitter {
   ];
   async request(method: string, params: unknown): Promise<unknown> {
     this.calls.push({ method, params });
+    if (this.requestHandler) return this.requestHandler(method, params);
     if (method === "thread/list") {
       return { data: this.threadListData, nextCursor: null };
+    }
+    if (method === "thread/read") {
+      const { threadId } = params as { threadId: string };
+      const settings = this.calls.findLast(call => call.method === "thread/settings/update" &&
+        (call.params as { threadId?: string }).threadId === threadId)?.params as { model?: string; effort?: string } | undefined;
+      return { thread: { id: threadId, model: settings?.model ?? "model-1", reasoningEffort: settings?.effort ?? "medium", status: { type: "idle" } } };
     }
     if (method === "thread/resume") {
       return { thread: { id: "thread-1", name: "Test", cwd: "/tmp", turns: [] } };
@@ -81,12 +89,14 @@ class FakeBridge extends EventEmitter {
 }
 
 class FakeDesktop extends EventEmitter {
+  canAdopt = true;
   owner = true;
   ready = true;
   supported = true;
   steerError: Error | null = null;
   replyError: Error | null = null;
   identity = "owner-generation-1";
+  adopt?: (threadId: string) => Promise<Record<string, unknown> | null>;
   conversation: Record<string, unknown> = { id: "thread-1", threadRuntimeStatus: { type: "active", activeFlags: [] }, turns: [{ id: "turn-active", status: "inProgress", items: [] }] };
   calls: Array<{ method: string; threadId: string; params: Record<string, unknown> }> = [];
   hasOwner(): boolean { return this.owner; }
@@ -94,6 +104,9 @@ class FakeDesktop extends EventEmitter {
   getConversation(): Record<string, unknown> { return this.conversation; }
   async openConversation(): Promise<Record<string, unknown> | null> {
     return this.owner ? this.conversation : null;
+  }
+  async adoptConversation(threadId: string): Promise<Record<string, unknown> | null> {
+    return this.adopt ? this.adopt(threadId) : this.openConversation();
   }
   async steerTurn(threadId: string, params: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method: "steer", threadId, params });
@@ -135,7 +148,15 @@ afterEach(async () => { while (closers.length) await closers.pop()?.(); });
 
 async function start(desktop?: FakeDesktop, promptQueue?: PromptQueueStore, ledger?: SubmissionLedger) {
   const bridge = new FakeBridge();
-  const gateway = new MobileGateway(bridge as never, config, desktop as never, undefined, promptQueue, ledger);
+  const creator = new FakeBridge();
+  let creatorClosed = false;
+  const gateway = new MobileGateway(bridge as never, config, desktop as never, undefined, promptQueue, ledger, async params => {
+    const result = await creator.request("thread/start", params);
+    const thread = (result as { thread: { id: string } }).thread;
+    await creator.request("thread/name/set", { threadId: thread.id, name: "手机新会话" });
+    creatorClosed = true;
+    return result;
+  });
   const server = createServer();
   server.on("upgrade", (request, socket, head) => gateway.handleUpgrade(request, socket, head));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -145,7 +166,7 @@ async function start(desktop?: FakeDesktop, promptQueue?: PromptQueueStore, ledg
     gateway.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
-  return { bridge, gateway, port: address.port };
+  return { bridge, creator, creatorClosed: () => creatorClosed, gateway, port: address.port };
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
@@ -210,6 +231,110 @@ describe("MobileGateway", () => {
   const asyncId = '["async","turn-active","agent-question",["[\\"request_user_input_async\\",\\"agent-question\\",0]"]]';
   const asyncQuestionId = '["request_user_input_async","agent-question",0]';
   const answerMessage = (inputId = asyncId, answers = { [asyncQuestionId]: ["A"] }, clientUserMessageId = "answer-1") => ({ type: "user-input.answer", requestId: clientUserMessageId, threadId: "thread-1", inputId, answers, clientUserMessageId });
+
+  it("publishes helper async choices live and steers the owning turn exactly once", async () => {
+    const { ws, messages, bridge } = await inputClient();
+    ws.send(JSON.stringify({ type: "user-input.list", threadId: "thread-1", requestId: "helper-list" }));
+    await waitFor(() => messages.some(m => m.requestId === "helper-list"));
+    bridge.emit("notification", { method: "turn/started", params: { threadId: "thread-1", turn: { id: "turn-active", status: "inProgress", items: [] } } });
+    bridge.emit("notification", { method: "item/completed", params: { threadId: "thread-1", turnId: "turn-active", item: asyncConversation().turns[0]!.items[0] } });
+    await waitFor(() => (messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests as unknown[])?.length === 1);
+    expect(messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests).toMatchObject([{ questions: [{ options: [{ label: "A" }, { label: "B" }] }] }]);
+    ws.send(JSON.stringify(answerMessage())); ws.send(JSON.stringify(answerMessage()));
+    await waitFor(() => messages.some(m => m.type === "user-input.submitted"));
+    expect(bridge.calls.filter(c => c.method === "turn/steer")).toEqual([{ method: "turn/steer", params: {
+      threadId: "thread-1", expectedTurnId: "turn-active", clientUserMessageId: "answer-1",
+      input: [{ type: "text", text: '<send_user_message_question_reply>\n[{"questionItemId":"[\\"request_user_input_async\\",\\"agent-question\\",0]","question":"Choose?","answer":"A"}]\n</send_user_message_question_reply>' }],
+    } }]);
+    expect(bridge.calls.some(c => c.method === "turn/start")).toBe(false);
+  });
+
+  it("restores helper async questions from latest history after opening and expires interrupted questions", async () => {
+    const { ws, messages, bridge } = await inputClient();
+    bridge.requestHandler = async method => method === "thread/resume" ? { thread: asyncConversation() }
+      : method === "thread/turns/list" ? { data: asyncConversation().turns, nextCursor: null } : {};
+    ws.send(JSON.stringify({ type: "thread.open", threadId: "thread-1", requestId: "helper-open" }));
+    await waitFor(() => messages.some(m => m.requestId === "helper-open"));
+    expect(messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests).toMatchObject([{ id: asyncId }]);
+    bridge.emit("notification", { method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-active", status: "interrupted" } } });
+    await waitFor(() => (messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests as unknown[])?.length === 0);
+    ws.send(JSON.stringify(answerMessage()));
+    await waitFor(() => messages.some(m => m.requestId === "answer-1"));
+    expect(messages.find(m => m.requestId === "answer-1")?.code).toBe("user_input_stale");
+    expect(bridge.calls.some(c => c.method.startsWith("turn/"))).toBe(false);
+  });
+
+  it("answers a completed helper async form with a new turn only after an explicit inactive reply", async () => {
+    const { ws, messages, bridge } = await inputClient();
+    bridge.requestHandler = async method => {
+      if (method === "thread/resume") return { thread: asyncConversation() };
+      if (method === "thread/turns/list") return { data: [{ ...asyncConversation().turns[0], status: "completed" }], nextCursor: null };
+      if (method === "turn/steer") throw new Error("NoActiveTurn");
+      if (method === "turn/start") return { turn: { id: "answer-turn", status: "inProgress", items: [] } };
+      return {};
+    };
+    ws.send(JSON.stringify({ type: "thread.open", threadId: "thread-1", requestId: "completed-form" }));
+    await waitFor(() => messages.some(m => m.requestId === "completed-form"));
+    ws.send(JSON.stringify(answerMessage()));
+    await waitFor(() => messages.some(m => m.type === "user-input.submitted"));
+    expect(bridge.calls.filter(c => c.method === "turn/start")).toHaveLength(1);
+  });
+
+  it("never retries an unconfirmed helper answer and clears the form on App Server disconnection", async () => {
+    const { ws, messages, bridge } = await inputClient();
+    bridge.requestHandler = async method => {
+      if (method === "thread/resume") return { thread: asyncConversation() };
+      if (method === "thread/turns/list") return { data: asyncConversation().turns, nextCursor: null };
+      if (method === "turn/steer") throw new Error("app-server request timed out: turn/steer");
+      return {};
+    };
+    ws.send(JSON.stringify({ type: "thread.open", threadId: "thread-1", requestId: "uncertain-form" }));
+    await waitFor(() => messages.some(m => m.requestId === "uncertain-form"));
+    ws.send(JSON.stringify(answerMessage()));
+    await waitFor(() => messages.some(m => m.requestId === "answer-1"));
+    expect(messages.find(m => m.requestId === "answer-1")?.code).toBe("submission_state_unknown");
+    expect(bridge.calls.some(c => c.method === "turn/start")).toBe(false);
+    bridge.ready = false; bridge.emit("offline", new Error("test disconnect"));
+    await waitFor(() => (messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests as unknown[])?.length === 0);
+  });
+
+  it("creates mobile tasks with Desktop ownership before allowing the first prompt", async () => {
+    const desktop = new FakeDesktop(); desktop.owner = false;
+    const { ws, messages, bridge, creator, creatorClosed } = await inputClient(desktop);
+    const thread = { id: "thread-1", cwd: process.cwd(), turns: [], threadSource: "codex-mobile-remote-desktop" };
+    creator.requestHandler = async method => method === "thread/start" ? { thread } : {};
+    desktop.adopt = async () => {
+      expect(creator.calls.some(c => c.method === "thread/name/set")).toBe(true);
+      expect(creatorClosed()).toBe(true);
+      desktop.owner = true; desktop.conversation = { ...thread, threadRuntimeStatus: { type: "idle" } };
+      return desktop.conversation;
+    };
+    ws.send(JSON.stringify({ type: "thread.start", requestId: "create-desktop", cwd: process.cwd() }));
+    await waitFor(() => messages.some(m => m.requestId === "create-desktop"));
+    expect(creator.calls.find(c => c.method === "thread/start")?.params).toMatchObject({ threadSource: "codex-mobile-remote-desktop" });
+    expect(bridge.calls.some(c => c.method === "thread/start")).toBe(false);
+    expect(desktop.owner).toBe(true);
+    desktop.conversation = asyncConversation(); desktop.emit("snapshot", desktop.conversation);
+    await waitFor(() => (messages.filter(m => m.type === "user-input.snapshot").at(-1)?.requests as unknown[])?.length === 1);
+    desktop.steerError = new Error("NoActiveTurn");
+    ws.send(JSON.stringify({ type: "turn.start", threadId: "thread-1", requestId: "first-prompt", text: "hello", clientUserMessageId: "first-prompt" }));
+    await waitFor(() => messages.some(m => m.requestId === "first-prompt"));
+    expect(desktop.calls.some(c => c.method === "start")).toBe(true);
+    expect(bridge.calls.some(c => c.method.startsWith("turn/"))).toBe(false);
+  });
+
+  it("blocks helper fallback when Desktop takeover times out, including after a Bridge restart", async () => {
+    const desktop = new FakeDesktop(); desktop.owner = false; desktop.adopt = async () => null;
+    const { ws, messages, bridge } = await inputClient(desktop);
+    bridge.requestHandler = async method => method === "thread/read" ? { thread: { id: "thread-1", cwd: process.cwd(), turns: [], threadSource: "codex-mobile-remote-desktop" } }
+      : method === "thread/turns/list" ? { data: [], nextCursor: null } : {};
+    ws.send(JSON.stringify({ type: "thread.open", requestId: "pending-owner", threadId: "thread-1" }));
+    await waitFor(() => messages.some(m => m.requestId === "pending-owner"));
+    ws.send(JSON.stringify({ type: "turn.start", threadId: "thread-1", requestId: "blocked-prompt", text: "hello", clientUserMessageId: "blocked-prompt" }));
+    await waitFor(() => messages.some(m => m.requestId === "blocked-prompt"));
+    expect(messages.find(m => m.requestId === "blocked-prompt")?.code).toBe("desktop_handoff_pending");
+    expect(bridge.calls.some(c => c.method === "thread/resume" || c.method.startsWith("turn/"))).toBe(false);
+  });
 
   it("publishes async questions and sends a trusted reply through Desktop exactly once", async () => {
     const desktop = new FakeDesktop(); desktop.conversation = asyncConversation();
@@ -776,6 +901,23 @@ describe("MobileGateway", () => {
     ws.close();
   });
 
+  it("recovers from a missed completion when the App Server list confirms the thread is idle", async () => {
+    const { bridge, ws, messages } = await inputClient();
+    bridge.emit("notification", {
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "missed-completion", status: "inProgress" } },
+    });
+    const thread = bridge.threadListData[0]!;
+    bridge.threadListData[0] = { ...thread, status: { type: "idle" } };
+
+    ws.send(JSON.stringify({ type: "threads.sync", requestId: "refresh-idle" }));
+    await waitFor(() => messages.some((message) => message.requestId === "refresh-idle"));
+    expect(messages.find((message) => message.requestId === "refresh-idle")).toMatchObject({
+      type: "threads.snapshot",
+      threads: expect.arrayContaining([expect.objectContaining({ id: "thread-1", status: { type: "idle" } })]),
+    });
+  });
+
   it("opens recent history and pages older turns without a full resume payload", async () => {
     const { bridge, port } = await start();
     const encoded = Buffer.from(token).toString("base64url");
@@ -795,6 +937,22 @@ describe("MobileGateway", () => {
     expect(bridge.calls).toContainEqual({ method: "thread/turns/list", params: { threadId: "thread-1", cursor: "older", limit: 20, sortDirection: "desc", itemsView: "full" } });
     expect(messages.find((message) => message.requestId === "older-page")?.history).toMatchObject({ nextCursor: null, hasMore: false });
     ws.close();
+  });
+
+  it("returns the completed reply on reopen even if an older phone knows the turn ID", async () => {
+    const { bridge, ws, messages } = await inputClient();
+    const prompt = { id: "prompt", type: "userMessage", content: [{ type: "text", text: "Hello" }] };
+    const reply = { id: "reply", type: "agentMessage", text: "Answer" };
+    const turn = { id: "turn-new", status: "completed", items: [prompt, reply] };
+    bridge.requestHandler = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "thread-1", turns: [] } };
+      if (method === "thread/turns/list") return { data: [turn], nextCursor: null };
+      return {};
+    };
+
+    ws.send(JSON.stringify({ type: "thread.open", requestId: "reopen", threadId: "thread-1", knownTurnIds: [turn.id] }));
+    await waitFor(() => messages.some((message) => message.type === "thread" && message.requestId === "reopen"));
+    expect(messages.find((message) => message.requestId === "reopen")).toMatchObject({ thread: { thread: { turns: [turn] } } });
   });
 
   it("lists models and workspace skills", async () => {
@@ -851,6 +1009,9 @@ describe("MobileGateway", () => {
     await waitFor(() => messages.some((message) => message.type === "thread.compaction.accepted") && messages.some((message) => message.type === "thread.settings.updated") && messages.some((message) => message.type === "turn.started"));
     expect(bridge.calls).toContainEqual({ method: "thread/compact/start", params: { threadId: "thread-1" } });
     expect(bridge.calls).toContainEqual({ method: "thread/settings/update", params: { threadId: "thread-1", model: "model-1", effort: "high", summary: "concise" } });
+    expect(messages.find(message => message.requestId === "settings-1")).toMatchObject({
+      modelSettings: { threadId: "thread-1", model: "model-1", effort: "high", editable: true },
+    });
     expect(bridge.calls).toContainEqual({
       method: "turn/start",
       params: {

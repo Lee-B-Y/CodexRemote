@@ -26,6 +26,7 @@ function thread(
     title: id,
     preview: '',
     updatedAt,
+    lastPromptAt:updatedAt,
     state,
     unread,
     cwd,
@@ -72,7 +73,7 @@ describe('ThreadList project grouping', () => {
     ]);
   });
 
-  it('includes assigned and unassigned main threads in Recent by update time', () => {
+  it('includes assigned and unassigned main threads in Recent by prompt time', () => {
     expect(buildThreadNavigation(threads, projects).recent.map((item) => item.id)).toEqual([
       'stray-directory', 'a-new', 'a-old', 'without-cwd',
     ]);

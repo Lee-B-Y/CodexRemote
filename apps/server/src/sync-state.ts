@@ -81,15 +81,27 @@ export class ThreadIndexStore {
     return [...this.threads.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  replace(items: ThreadSummary[]): void {
+  replace(items: ThreadSummary[], versionBeforeFetch = this.version): void {
+    const racingChanges = this.deltaAfter(versionBeforeFetch);
+    const changedDuringFetch = new Set(racingChanges?.upserts.map((item) => item.id));
     const overlays = new Map(this.threads);
     this.threads.clear();
     for (const item of items) this.threads.set(item.id, clone(item));
+    for (const id of racingChanges?.removedIds ?? []) this.threads.delete(id);
     for (const [id, overlay] of overlays) {
       const base = this.threads.get(id);
-      if (!base || overlay.updatedAt >= base.updatedAt || statusActive(overlay.status)) {
-        this.threads.set(id, { ...base, ...clone(overlay) });
+      if (!base) {
+        this.threads.set(id, overlay);
+        continue;
       }
+      const metadata = overlay.updatedAt >= base.updatedAt ? { ...base, ...overlay } : base;
+      this.threads.set(id, {
+        ...metadata,
+        // A cached running status has no authority over a refresh unless an
+        // update for this thread arrived while the list request was in flight.
+        status: changedDuringFetch.has(id) ? overlay.status : base.status ?? overlay.status,
+        lastPromptAt: Math.max(base.lastPromptAt ?? 0, overlay.lastPromptAt ?? 0),
+      });
     }
     this.initialized = true;
     this.version = Math.max(1, this.version + 1);
@@ -148,9 +160,4 @@ export class ThreadIndexStore {
 
 function clone<T>(value: T): T {
   return structuredClone(value);
-}
-
-function statusActive(value: unknown): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  return String((value as { type?: unknown }).type ?? "").toLowerCase() === "active";
 }

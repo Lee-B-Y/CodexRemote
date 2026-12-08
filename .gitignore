@@ -12,3 +12,9 @@ deploy/windows/private/
 deploy/android/private/
 apps/mobile/android/local.properties
 apps/mobile/artifacts/
+artifacts/windows/
+.playwright-cli/
+output/playwright/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo

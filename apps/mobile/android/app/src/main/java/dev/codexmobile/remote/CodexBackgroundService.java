@@ -10,6 +10,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Bundle;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
@@ -25,6 +26,7 @@ public class CodexBackgroundService extends Service {
     static final String EXTRA_THREAD_ID = "threadId";
     static final String EXTRA_OPEN_ACTION = "openAction";
     static final String EXTRA_SERVER_URL = "serverUrl";
+    static final String EXTRA_DEVICE_SCOPE = "deviceScope";
 
     private static final String PREFS = "codex_mobile_background_service";
     private static final String KEY_RUNNING = "running";
@@ -33,8 +35,10 @@ public class CodexBackgroundService extends Service {
     private static final String KEY_THREAD_ID = "threadId";
     private static final String KEY_OPEN_ACTION = "openAction";
     private static final String KEY_SERVER_URL = "serverUrl";
+    private static final String KEY_DEVICE_SCOPE = "deviceScope";
     private static final int NOTIFICATION_ID = 41001;
     private CodexBackgroundSocket backgroundSocket;
+    private String runtimeDeviceScope = "";
 
     @Override
     public void onCreate() {
@@ -46,13 +50,22 @@ public class CodexBackgroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
+        String configuredScope = currentDeviceScope(this);
+        String requestedScope = intent == null ? configuredScope : intent.getStringExtra(EXTRA_DEVICE_SCOPE);
         if (ACTION_STOP.equals(action)) {
+            // A queued stop for A must not tear down B after a rapid switch.
+            if (!configuredScope.isEmpty() && !configuredScope.equals(requestedScope)) return START_STICKY;
             markRunning(false);
             if (backgroundSocket != null) backgroundSocket.stop();
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
+
+        if (requestedScope == null || requestedScope.isEmpty() || !requestedScope.equals(configuredScope)) {
+            return START_NOT_STICKY;
+        }
+        runtimeDeviceScope = requestedScope;
 
         ServiceState previous = readState();
         String title = valueOrFallback(intent, EXTRA_TITLE, previous.title,
@@ -64,12 +77,12 @@ public class CodexBackgroundService extends Service {
         String serverUrl = valueOrFallback(intent, EXTRA_SERVER_URL, previous.serverUrl, "");
 
         persistState(title, text, threadId, openAction, serverUrl, true);
-        Notification notification = buildNotification(title, text, threadId, openAction);
+        Notification notification = buildNotification(title, text, threadId, openAction, requestedScope);
         int foregroundType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 : 0;
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundType);
-        backgroundSocket.start(serverUrl);
+        backgroundSocket.start(serverUrl, requestedScope);
         return START_STICKY;
     }
 
@@ -81,23 +94,24 @@ public class CodexBackgroundService extends Service {
 
     @Override
     public void onDestroy() {
-        markRunning(false);
+        if (runtimeDeviceScope.equals(currentDeviceScope(this))) markRunning(false);
         if (backgroundSocket != null) backgroundSocket.stop();
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 
-    private Notification buildNotification(String title, String text, String threadId, String openAction) {
+    private Notification buildNotification(String title, String text, String threadId, String openAction, String deviceScope) {
         Intent activityIntent = new Intent(this, MainActivity.class)
                 .setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        NotificationActionStore.decorate(activityIntent, threadId, openAction, "background");
+        NotificationActionStore.decorate(activityIntent, threadId, openAction, "background", deviceScope);
         PendingIntent contentIntent = PendingIntent.getActivity(
                 this,
                 requestCode("background", threadId, openAction),
                 activityIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+        Bundle extras = new Bundle(); extras.putString(EXTRA_DEVICE_SCOPE, deviceScope);
         return new NotificationCompat.Builder(this, CodexNotificationChannels.BACKGROUND)
                 .setSmallIcon(R.drawable.ic_codex_notification)
                 .setContentTitle(title)
@@ -109,22 +123,46 @@ public class CodexBackgroundService extends Service {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .addExtras(extras)
                 .build();
     }
 
-    static void start(Context context, String title, String text, String threadId, String openAction, String serverUrl) {
+    static synchronized void start(Context context, String title, String text, String threadId, String openAction, String serverUrl, String deviceScope) {
+        if (deviceScope == null || deviceScope.isEmpty()) throw new IllegalArgumentException("deviceScope is required");
+        String previous = currentDeviceScope(context);
+        if (!deviceScope.equals(previous)) {
+            CodexDeviceNotifications.cancelOwned(context, previous.isEmpty() ? null : previous);
+            NotificationActionStore.clear(context);
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_DEVICE_SCOPE, deviceScope).putString(KEY_SERVER_URL, serverUrl)
+                .putBoolean(KEY_RUNNING, true).commit();
         Intent intent = command(context, ACTION_START, title, text, threadId, openAction, serverUrl);
+        intent.putExtra(EXTRA_DEVICE_SCOPE, deviceScope);
         ContextCompat.startForegroundService(context, intent);
     }
 
-    static void update(Context context, String title, String text, String threadId, String openAction) {
+    static synchronized void update(Context context, String title, String text, String threadId, String openAction, String deviceScope) {
+        if (!CodexDeviceNotifications.accepts(context, deviceScope)) throw new IllegalArgumentException("Device scope is no longer active");
         Intent intent = command(context, ACTION_UPDATE, title, text, threadId, openAction, null);
+        intent.putExtra(EXTRA_DEVICE_SCOPE, deviceScope);
         ContextCompat.startForegroundService(context, intent);
     }
 
-    static void stop(Context context) {
+    static synchronized void stop(Context context) {
+        String previous = currentDeviceScope(context);
+        // Invalidate producers before Android dispatches the asynchronous service command.
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_DEVICE_SCOPE, "").putBoolean(KEY_RUNNING, false).commit();
+        CodexDeviceNotifications.cancelOwned(context, null);
+        NotificationActionStore.clear(context);
         Intent intent = new Intent(context, CodexBackgroundService.class).setAction(ACTION_STOP);
+        intent.putExtra(EXTRA_DEVICE_SCOPE, previous);
         context.startService(intent);
+    }
+
+    static synchronized String currentDeviceScope(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_DEVICE_SCOPE, "");
     }
 
     static boolean isMarkedRunning(Context context) {

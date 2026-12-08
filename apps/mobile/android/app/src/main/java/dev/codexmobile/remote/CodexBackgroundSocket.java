@@ -71,12 +71,15 @@ final class CodexBackgroundSocket {
     private volatile int reconnectAttempts;
     private volatile String serverUrl = "";
     private volatile String credentialFingerprint = "";
+    private volatile String deviceScope = "";
+    private volatile String sessionToken = "";
     private long socketEpoch;
     private boolean recoveredNotificationsPending;
 
     CodexBackgroundSocket(Context context) {
         this.context = context.getApplicationContext();
         notificationLedger = new CodexNotificationLedger(this.context);
+        deviceScope = CodexBackgroundService.currentDeviceScope(this.context);
         credentialFingerprint = notificationLedger.fingerprint();
         recoveredApprovalEntries.putAll(notificationLedger.approvals());
         recoveredAttentionEntries.putAll(notificationLedger.attentions());
@@ -90,13 +93,22 @@ final class CodexBackgroundSocket {
     }
 
     synchronized void start(String nextServerUrl) {
+        start(nextServerUrl, CodexBackgroundService.currentDeviceScope(context));
+    }
+
+    synchronized void start(String nextServerUrl, String nextDeviceScope) {
+        synchronized (CodexBackgroundService.class) {
+            if (!CodexDeviceNotifications.accepts(context, nextDeviceScope)) return;
+            try { sessionToken = SecureTokenPlugin.readStoredValue(context, TOKEN_KEY); }
+            catch (Exception ignored) { sessionToken = ""; }
+        }
         String normalized = nextServerUrl == null ? "" : nextServerUrl.trim();
         String nextFingerprint = credentialFingerprint(normalized);
         boolean restoredSession = serverUrl.isEmpty()
                 && !credentialFingerprint.isEmpty()
                 && nextFingerprint.equals(credentialFingerprint);
         boolean changed = !restoredSession
-                && (!normalized.equals(serverUrl) || !nextFingerprint.equals(credentialFingerprint));
+                && (!normalized.equals(serverUrl) || !nextFingerprint.equals(credentialFingerprint) || !nextDeviceScope.equals(deviceScope));
         if (changed) {
             handler.removeCallbacks(reconnectRunnable);
             reconnectAttempts = 0;
@@ -107,6 +119,7 @@ final class CodexBackgroundSocket {
             if (active != null) active.cancel();
         }
         serverUrl = normalized;
+        deviceScope = nextDeviceScope;
         credentialFingerprint = nextFingerprint;
         notificationLedger.setFingerprint(nextFingerprint);
         stopped = false;
@@ -128,15 +141,17 @@ final class CodexBackgroundSocket {
         reconnectAttempts = 0;
         serverUrl = "";
         credentialFingerprint = "";
+        sessionToken = "";
     }
 
     private void clearSessionState() {
+        CodexDeviceNotifications.cancelOwned(context, deviceScope);
         NotificationManagerCompat manager = NotificationManagerCompat.from(context);
         for (Map.Entry<String, String> entry : notifiedAttention.entrySet()) {
-            manager.cancel(notificationId("attention:" + entry.getValue() + ":" + entry.getKey()));
+            manager.cancel(scopedNotificationId("attention:" + entry.getValue() + ":" + entry.getKey()));
         }
         for (String requestId : approvalTracker.requestIds()) {
-            manager.cancel(notificationId("approval:" + requestId));
+            manager.cancel(scopedNotificationId("approval:" + requestId));
         }
         for (String persistedId : notificationLedger.notificationIds().keySet()) {
             try { manager.cancel(Integer.parseInt(persistedId)); } catch (NumberFormatException ignored) { }
@@ -163,7 +178,7 @@ final class CodexBackgroundSocket {
     private String credentialFingerprint(String normalizedServerUrl) {
         if (normalizedServerUrl.isEmpty()) return "";
         try {
-            String token = SecureTokenPlugin.readStoredValue(context, TOKEN_KEY);
+            String token = sessionToken;
             if (token == null || token.isEmpty()) return "";
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] value = (normalizedServerUrl + "\0" + token).getBytes(StandardCharsets.UTF_8);
@@ -174,9 +189,9 @@ final class CodexBackgroundSocket {
     }
 
     private synchronized void connect() {
-        if (stopped || serverUrl.isEmpty() || socket != null) return;
+        if (stopped || serverUrl.isEmpty() || socket != null || !CodexDeviceNotifications.accepts(context, deviceScope)) return;
         try {
-            String token = SecureTokenPlugin.readStoredValue(context, TOKEN_KEY);
+            String token = sessionToken;
             if (token == null || token.isEmpty()) {
                 scheduleReconnect();
                 return;
@@ -219,7 +234,8 @@ final class CodexBackgroundSocket {
     };
 
     private synchronized boolean isCurrent(WebSocket webSocket, long epoch) {
-        return !stopped && socketEpoch == epoch && socket == webSocket;
+        return !stopped && socketEpoch == epoch && socket == webSocket
+                && CodexDeviceNotifications.accepts(context, deviceScope);
     }
 
     private synchronized void disconnected(WebSocket webSocket, long epoch) {
@@ -334,13 +350,13 @@ final class CodexBackgroundSocket {
         if (!recoveredNotificationsPending) return;
         NotificationManagerCompat manager = NotificationManagerCompat.from(context);
         for (String requestId : new HashSet<>(recoveredApprovalEntries.keySet())) {
-            int id = notificationId("approval:" + requestId);
+            int id = scopedNotificationId("approval:" + requestId);
             manager.cancel(id);
             notificationLedger.removeApproval(requestId);
             notificationLedger.removeNotification(id);
         }
         for (Map.Entry<String, String> entry : new HashSet<>(recoveredAttentionEntries.entrySet())) {
-            int id = notificationId("attention:" + entry.getValue() + ":" + entry.getKey());
+            int id = scopedNotificationId("attention:" + entry.getValue() + ":" + entry.getKey());
             manager.cancel(id);
             notificationLedger.removeAttention(entry.getKey());
             notificationLedger.removeNotification(id);
@@ -360,7 +376,7 @@ final class CodexBackgroundSocket {
 
     private synchronized void markRecoveredApprovalCurrent(String requestId) {
         if (recoveredApprovalEntries.remove(requestId) == null) return;
-        int id = notificationId("approval:" + requestId);
+        int id = scopedNotificationId("approval:" + requestId);
         recoveredNotificationEntries.remove(String.valueOf(id));
         NotificationManagerCompat.from(context).cancel(id);
         notificationLedger.removeApproval(requestId);
@@ -370,7 +386,7 @@ final class CodexBackgroundSocket {
     private synchronized void markRecoveredAttentionCurrent(String threadId) {
         String recoveredState = recoveredAttentionEntries.remove(threadId);
         if (recoveredState == null) return;
-        int id = notificationId("attention:" + recoveredState + ":" + threadId);
+        int id = scopedNotificationId("attention:" + recoveredState + ":" + threadId);
         recoveredNotificationEntries.remove(String.valueOf(id));
         NotificationManagerCompat.from(context).cancel(id);
         notificationLedger.removeAttention(threadId);
@@ -435,7 +451,7 @@ final class CodexBackgroundSocket {
                 : method.contains("permissions") ? "Codex 请求额外权限" : "Codex 等待命令确认";
         String text = firstString(approval, "command", "reason", "detail", "title");
         if (text.isEmpty()) text = "打开 App 查看详情并确认。";
-        int id = notificationId("approval:" + requestId);
+        int id = scopedNotificationId("approval:" + requestId);
         if (!notificationLedger.claimNotification(id, threadId)) {
             notifiedApprovalIds.add(requestId);
             notificationLedger.putApproval(requestId, threadId);
@@ -469,7 +485,7 @@ final class CodexBackgroundSocket {
 
     private synchronized void handleApprovalResolved(String requestId) {
         recoveredApprovalEntries.remove(requestId);
-        int id = notificationId("approval:" + requestId);
+        int id = scopedNotificationId("approval:" + requestId);
         recoveredNotificationEntries.remove(String.valueOf(id));
         NotificationManagerCompat.from(context).cancel(id);
         notifiedApprovalIds.remove(requestId);
@@ -500,7 +516,7 @@ final class CodexBackgroundSocket {
         String eventId = turn == null ? "latest" : firstString(turn, "id", "turnId", "completedAt", "startedAt");
         if (eventId.isEmpty()) eventId = "latest";
         String threadTitle = threadTitles.getOrDefault(threadId, "Codex 任务");
-        post(notificationId("turn:" + threadId + ":" + eventId), CodexNotificationChannels.COMPLETIONS,
+        post(scopedNotificationId("turn:" + threadId + ":" + eventId), CodexNotificationChannels.COMPLETIONS,
                 "completion", threadId, "openThread", title, threadTitle);
     }
 
@@ -520,6 +536,7 @@ final class CodexBackgroundSocket {
         if (threadParentIds.containsKey(threadId)) return;
         Runnable fallback = () -> {
             synchronized (CodexBackgroundSocket.this) {
+                if (!CodexDeviceNotifications.accepts(context, deviceScope)) return;
                 completionTimers.remove(threadId);
                 if (!state.equals(threadStates.get(threadId)) || !isTerminalState(state)) return;
                 JSONObject syntheticTurn = new JSONObject();
@@ -569,12 +586,13 @@ final class CodexBackgroundSocket {
         }
         Runnable show = () -> {
             synchronized (CodexBackgroundSocket.this) {
+                if (!CodexDeviceNotifications.accepts(context, deviceScope)) return;
                 attentionTimers.remove(threadId);
                 if (!state.equals(desiredAttention.get(threadId))) return;
                 if ("approval".equals(state) && approvalTracker.hasThread(threadId)) return;
                 String title = "input".equals(state) ? "Codex 等待你的输入" : "Codex 等待审批";
                 String text = threadTitles.getOrDefault(threadId, "Codex 任务") + " · 打开 App 继续处理。";
-                if (post(notificationId("attention:" + state + ":" + threadId),
+                if (post(scopedNotificationId("attention:" + state + ":" + threadId),
                         "input".equals(state) ? CodexNotificationChannels.INPUTS : CodexNotificationChannels.APPROVALS,
                         "approval", threadId, "input".equals(state) ? "openThread" : "openApproval", title, text)) {
                     notifiedAttention.put(threadId, state);
@@ -611,7 +629,7 @@ final class CodexBackgroundSocket {
         for (String requestId : requestIds) {
             notifiedApprovalIds.remove(requestId);
             notificationLedger.removeApproval(requestId);
-            int id = notificationId("approval:" + requestId);
+            int id = scopedNotificationId("approval:" + requestId);
             notificationLedger.removeNotification(id);
             manager.cancel(id);
         }
@@ -646,25 +664,28 @@ final class CodexBackgroundSocket {
     }
 
     private void cancelAttentionNotification(String threadId, String state) {
-        int id = notificationId("attention:" + state + ":" + threadId);
+        int id = scopedNotificationId("attention:" + state + ":" + threadId);
         NotificationManagerCompat.from(context).cancel(id);
         notificationLedger.removeAttention(threadId);
         notificationLedger.removeNotification(id);
     }
 
     private boolean post(int id, String channel, String kind, String threadId, String action, String title, String text) {
+        synchronized (CodexBackgroundService.class) {
+        if (!CodexDeviceNotifications.accepts(context, deviceScope)) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false;
         CodexNotificationChannels.ensureCreated(context);
         Intent activityIntent = new Intent(context, MainActivity.class)
                 .setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        NotificationActionStore.decorate(activityIntent, threadId, action, kind);
+        NotificationActionStore.decorate(activityIntent, threadId, action, kind, deviceScope);
         PendingIntent contentIntent = PendingIntent.getActivity(
                 context,
                 CodexBackgroundService.requestCode(kind, threadId, action),
                 activityIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        android.os.Bundle extras = new android.os.Bundle(); extras.putString("deviceScope", deviceScope);
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_codex_notification)
                 .setContentTitle(title)
@@ -676,6 +697,7 @@ final class CodexBackgroundSocket {
                 .setCategory(NotificationCompat.CATEGORY_EVENT)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(false)
+                .addExtras(extras)
                 .setGroup("codex-thread-" + threadId);
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             builder.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_VIBRATE);
@@ -687,6 +709,7 @@ final class CodexBackgroundSocket {
             return true;
         } catch (RuntimeException ignored) {
             return false;
+        }
         }
     }
 
@@ -729,6 +752,10 @@ final class CodexBackgroundSocket {
             }
         }
         return "";
+    }
+
+    private int scopedNotificationId(String key) {
+        return notificationId(deviceScope + ":" + key);
     }
 
     static int notificationId(String key) {

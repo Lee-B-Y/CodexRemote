@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react';
 import type { RemoteAttachment, RemoteMessage } from '../types/protocol';
 import { DiffView } from './DiffView';
+import { ChevronRightIcon } from './Icons';
 import { Markdown } from './Markdown';
 import {HistoryQuestionReply} from './QuestionCard';
 
@@ -185,7 +186,7 @@ export const MessageBubble = memo(function MessageBubble({ message, agentTargets
             onToggle={(event) => setDetailsOpen(event.currentTarget.open)}
           >
             <summary>
-              <span className="event-disclosure" aria-hidden="true">›</span>
+              <span className="event-disclosure" aria-hidden="true"><ChevronRightIcon /></span>
               <span className="event-kind">{isSubagent ? 'Agent' : isDiff ? 'Diff' : '工具'}</span>
               <span className="event-summary">
                 <strong>{author}</strong>

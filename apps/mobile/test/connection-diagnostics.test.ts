@@ -1,6 +1,7 @@
-import {describe,it,expect} from 'vitest';
-import {connectionDiagnosis} from '../src/lib/connectionDiagnostics';
-describe('Direct HTTPS reverse-tunnel diagnostics',()=>{
+import {describe,it,expect,vi,afterEach} from 'vitest';
+import {connectionDiagnosis,diagnoseConnection} from '../src/lib/connectionDiagnostics';
+afterEach(()=>vi.unstubAllGlobals());
+describe('Lee direct HTTPS reverse-tunnel diagnostics',()=>{
  it('distinguishes an available cloud edge from an unavailable Windows path',()=>{
   expect(connectionDiagnosis(true,null)).toMatch(/入口正常.*隧道.*Bridge/);
   expect(connectionDiagnosis(false,null)).toMatch(/域名.*TLS.*网络/);
@@ -15,5 +16,30 @@ describe('Direct HTTPS reverse-tunnel diagnostics',()=>{
   expect(connectionDiagnosis(true,{ok:false})).toMatch(/App Server.*未就绪/);
   expect(connectionDiagnosis(true,{ok:true,desktopIpcReady:false})).toMatch(/桌面 IPC.*未就绪/);
   expect(connectionDiagnosis(true,{ok:true,desktopIpcReady:true})).toMatch(/WebSocket.*配对令牌/);
+ });
+});
+
+describe('shared-domain device diagnostics',()=>{
+ it('uses only the selected token for device probes and leaves edge checks anonymous',async()=>{
+  const fetchMock=vi.fn(async(url:URL,init:RequestInit)=>new Response(JSON.stringify(url.pathname==='/edge-health'?{ok:true}:{ok:true,desktopIpcReady:true,service:'codex-mobile-remote'})));
+  vi.stubGlobal('fetch',fetchMock);
+  expect(await diagnoseConnection('https://codex.hitlee.de5.net','selected-token')).toMatch(/WebSocket.*配对令牌/);
+  for(const [url,init] of fetchMock.mock.calls){
+   expect(new Headers(init.headers).get('Authorization')).toBe(url.pathname==='/edge-health'?null:'Bearer selected-token');
+  }
+ });
+ it('reports a rejected token instead of trusting a rejected response body',async()=>{
+  vi.stubGlobal('fetch',vi.fn(async(url:URL)=>new Response(JSON.stringify(url.pathname==='/edge-health'?{ok:true}:{service:'codex-mobile-remote',ok:true,desktopIpcReady:true}),{status:url.pathname==='/edge-health'?200:401})));
+  expect(await diagnoseConnection('https://codex.hitlee.de5.net','wrong-token')).toMatch(/令牌.*无效|令牌.*登记/);
+ });
+ it('does not diagnose another Windows when the selected device is offline',async()=>{
+  vi.stubGlobal('fetch',vi.fn(async(url:URL)=>new Response(JSON.stringify(url.pathname==='/edge-health'?{ok:true}:{}),{status:url.pathname==='/edge-health'?200:502})));
+  expect(await diagnoseConnection('https://codex.hitlee.de5.net','offline-host-token')).toMatch(/隧道.*Bridge.*不可达/);
+ });
+ it('does not send unauthenticated device health requests when no token exists',async()=>{
+  const fetchMock=vi.fn(async(_url:URL,_init:RequestInit)=>new Response(JSON.stringify({ok:true})));
+  vi.stubGlobal('fetch',fetchMock);
+  expect(await diagnoseConnection('https://codex.hitlee.de5.net','')).toMatch(/令牌/);
+  expect(fetchMock.mock.calls.every(call=>call[0].pathname==='/edge-health')).toBe(true);
  });
 });

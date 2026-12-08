@@ -17,8 +17,22 @@ function collab(detail: Record<string, unknown>): RemoteMessage {
 }
 
 describe('Subagent presentation', () => {
+  it('does not turn explicitly attached side chats into Subagents when collaboration events mention them', () => {
+    const side: RemoteThread = {
+      id: 'attached-side', title: 'Side discussion', preview: '', updatedAt: 1, state: 'idle', unread: 0,
+      cwd: '/tmp', modelProvider: '', parentThreadId: 'parent', agentNickname: null, agentRole: null, source: null,
+      sideChat: { parentThreadId: 'parent', persistent: true },
+    };
+    const worker = { ...side, id: 'ordinary-worker', sideChat: null, agentNickname: 'Worker', agentRole: 'worker' };
+    const entries = groupConsecutiveToolMessages([collab({
+      receiverThreadIds: [side.id, worker.id],
+      agentsStates: { [side.id]: { nickname: 'Side discussion', status: 'completed' }, [worker.id]: { nickname: 'Worker', status: 'running' } },
+    })]);
+    expect(resolveConversationEntryAgentNames(entries, [side, worker])[0]?.agentTargets.map((target) => target.id)).toEqual(['ordinary-worker']);
+  });
+
   it('hides Guardian receivers even when their index entry is missing and other branches repeat the id', () => {
-    const guardianId = '00000000-0000-4000-8000-000000000001';
+    const guardianId = '019f9c86-c712-7be1-8699-597617b734bb';
     const messages = [collab({
       receiverThreads: [{ threadId: guardianId, thread: { id: guardianId, agentNickname: 'Worker',
         source: { subagent: { other: 'guardian' } }, status: { type: 'idle' } } }],
@@ -42,11 +56,11 @@ describe('Subagent presentation', () => {
 
   it('recovers Subagent ids from compact cached collaboration text', () => {
     const cached = collab({});
-    cached.content = 'Agent: 00000000-0000-4000-8000-000000000002\n00000000-0000-4000-8000-000000000002: running';
+    cached.content = 'Agent: 019f99bb-d520-7431-83cc-6636fdcf61b3\n019f99bb-d520-7431-83cc-6636fdcf61b3: running';
     cached.detail = undefined;
     expect(subagentsFromMessages([cached])).toEqual([{
-      id: '00000000-0000-4000-8000-000000000002',
-      label: '00000000',
+      id: '019f99bb-d520-7431-83cc-6636fdcf61b3',
+      label: '019f99bb',
       state: 'running',
     }]);
   });
@@ -55,11 +69,11 @@ describe('Subagent presentation', () => {
     const cached = collab({});
     cached.itemType = 'subagentActivity';
     cached.toolName = 'Subagent 活动';
-    cached.content = 'started\n00000000-0000-4000-8000-000000000002\n/agent/path';
+    cached.content = 'started\n019f99bb-d520-7431-83cc-6636fdcf61b3\n/agent/path';
     cached.detail = undefined;
     expect(subagentsFromMessages([cached])).toEqual([{
-      id: '00000000-0000-4000-8000-000000000002',
-      label: '00000000',
+      id: '019f99bb-d520-7431-83cc-6636fdcf61b3',
+      label: '019f99bb',
       state: 'unknown',
     }]);
     const prompt = { ...cached, itemType: 'collabAgentToolCall', toolName: 'Subagent · spawnAgent' };
@@ -67,8 +81,8 @@ describe('Subagent presentation', () => {
   });
 
   it('reads wait-agent names from structured receiverThreads and ignores UUID examples in the report body', () => {
-    const targetId = '00000000-0000-4000-8000-000000000001';
-    const unrelatedId = '00000000-0000-4000-8000-000000000002';
+    const targetId = '019f9c86-c712-7be1-8699-597617b734bb';
+    const unrelatedId = '019f99bb-d520-7431-83cc-6636fdcf61b3';
     const wait = collab({
       receiverThreadIds: [targetId],
       receiverThreads: [{
@@ -92,7 +106,7 @@ describe('Subagent presentation', () => {
   });
 
   it('reads a wait-agent nickname from nested source metadata when the thread field has no direct nickname', () => {
-    const targetId = '00000000-0000-4000-8000-000000000003';
+    const targetId = '019f9c86-fc9e-7253-936d-43c5d01fbdba';
     const wait = collab({
       receiverThreads: [{
         threadId: targetId,
@@ -112,10 +126,10 @@ describe('Subagent presentation', () => {
   });
 
   it('resolves opaque ids to live agent nicknames and hides unresolved identifiers', () => {
-    const cached = collab({ receiverThreadIds: ['00000000-0000-4000-8000-000000000002'] });
+    const cached = collab({ receiverThreadIds: ['019f99bb-d520-7431-83cc-6636fdcf61b3'] });
     const rawEntries = groupConsecutiveToolMessages([cached]);
     const thread: RemoteThread = {
-      id: '00000000-0000-4000-8000-000000000002', title: 'Audit worker', preview: '', updatedAt: 1,
+      id: '019f99bb-d520-7431-83cc-6636fdcf61b3', title: 'Audit worker', preview: '', updatedAt: 1,
       state: 'running', unread: 0, cwd: '/tmp', modelProvider: '', parentThreadId: 'parent',
       agentNickname: 'Singer', agentRole: 'worker', source: null,
     };

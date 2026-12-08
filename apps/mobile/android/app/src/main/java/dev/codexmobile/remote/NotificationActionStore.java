@@ -3,6 +3,7 @@ package dev.codexmobile.remote;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 
 import com.getcapacitor.JSObject;
 
@@ -14,6 +15,7 @@ final class NotificationActionStore {
     static final String EXTRA_ACTION = "action";
     static final String EXTRA_KIND = "notificationKind";
     static final String EXTRA_NONCE = "notificationNonce";
+    static final String EXTRA_DEVICE_SCOPE = "deviceScope";
 
     private static final String PREFS = "codex_mobile_notification_actions";
     private static final String KEY_THREAD_ID = "threadId";
@@ -21,15 +23,25 @@ final class NotificationActionStore {
     private static final String KEY_KIND = "kind";
     private static final String KEY_NONCE = "nonce";
     private static final String KEY_PENDING = "pending";
+    private static final String KEY_DEVICE_SCOPE = "deviceScope";
 
     private NotificationActionStore() {}
 
     static Intent decorate(Intent intent, String threadId, String action, String kind) {
+        return decorate(intent, threadId, action, kind, "");
+    }
+
+    static Intent decorate(Intent intent, String threadId, String action, String kind, String deviceScope) {
         intent.putExtra(EXTRA_SOURCE, true);
         intent.putExtra(EXTRA_THREAD_ID, safe(threadId));
         intent.putExtra(EXTRA_ACTION, safe(action));
         intent.putExtra(EXTRA_KIND, safe(kind));
         intent.putExtra(EXTRA_NONCE, UUID.randomUUID().toString());
+        intent.putExtra(EXTRA_DEVICE_SCOPE, safe(deviceScope));
+        // Extras are excluded from PendingIntent identity. Keep source ownership in its URI too.
+        intent.setData(new Uri.Builder().scheme("codexremote").authority("notification")
+                .appendPath(safe(deviceScope)).appendPath(safe(kind))
+                .appendPath(safe(threadId)).appendPath(safe(action)).build());
         return intent;
     }
 
@@ -46,6 +58,7 @@ final class NotificationActionStore {
         result.put("action", safe(intent.getStringExtra(EXTRA_ACTION)));
         result.put("kind", safe(intent.getStringExtra(EXTRA_KIND)));
         result.put("nonce", safe(intent.getStringExtra(EXTRA_NONCE)));
+        result.put("deviceScope", safe(intent.getStringExtra(EXTRA_DEVICE_SCOPE)));
         return result;
     }
 
@@ -59,6 +72,7 @@ final class NotificationActionStore {
                 .putString(KEY_ACTION, payload.optString("action", ""))
                 .putString(KEY_KIND, payload.optString("kind", ""))
                 .putString(KEY_NONCE, payload.optString("nonce", ""))
+                .putString(KEY_DEVICE_SCOPE, payload.optString("deviceScope", ""))
                 .apply();
     }
 
@@ -72,8 +86,13 @@ final class NotificationActionStore {
         result.put("action", preferences.getString(KEY_ACTION, ""));
         result.put("kind", preferences.getString(KEY_KIND, ""));
         result.put("nonce", preferences.getString(KEY_NONCE, ""));
+        result.put("deviceScope", preferences.getString(KEY_DEVICE_SCOPE, ""));
         preferences.edit().clear().apply();
         return result;
+    }
+
+    static void clear(Context context) {
+        preferences(context).edit().clear().commit();
     }
 
     private static SharedPreferences preferences(Context context) {

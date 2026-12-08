@@ -1,18 +1,22 @@
 import { useState, type FormEvent } from 'react';
-import { DEFAULT_SERVER_URL, normalizeServerUrl, saveRemoteConfig, storageDescription, type RemoteConfig } from '../lib/configStore';
+import { DEFAULT_SERVER_URL, normalizeServerUrl, saveRemoteConfig, storageDescription, type DeviceProfileDraft, type RemoteConfig, type RemoteDeviceConfig } from '../lib/configStore';
 import { EyeIcon, ShieldIcon } from './Icons';
+import { UpdatePanel } from './UpdatePanel';
 
 interface SetupScreenProps {
   initialConfig?: RemoteConfig | null;
+  initialDevice?: RemoteDeviceConfig | null;
+  onSaveDevice?: (draft: DeviceProfileDraft) => Promise<void>;
   onSaved: (config: RemoteConfig) => void;
   onCancel?: () => void;
   onForget?: () => void;
   onFullRefresh?: () => Promise<void>;
 }
 
-export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFullRefresh }: SetupScreenProps) {
-  const [serverUrl, setServerUrl] = useState(initialConfig?.serverUrl ?? DEFAULT_SERVER_URL);
-  const [pairingToken, setPairingToken] = useState(initialConfig?.pairingToken ?? '');
+export function SetupScreen({ initialConfig, initialDevice, onSaveDevice, onSaved, onCancel, onForget, onFullRefresh }: SetupScreenProps) {
+  const [nickname, setNickname] = useState(initialDevice?.nickname ?? '');
+  const [serverUrl, setServerUrl] = useState(initialDevice?.serverUrl ?? initialConfig?.serverUrl ?? DEFAULT_SERVER_URL);
+  const [pairingToken, setPairingToken] = useState(initialDevice?.pairingToken ?? initialConfig?.pairingToken ?? '');
   const [showToken, setShowToken] = useState(false);
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -23,6 +27,10 @@ export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFull
     setSaving(true);
     setError('');
     try {
+      if (onSaveDevice) {
+        await onSaveDevice({ id: initialDevice?.id, nickname, serverUrl: normalizeServerUrl(serverUrl), pairingToken });
+        return;
+      }
       const saved = await saveRemoteConfig({
         serverUrl: normalizeServerUrl(serverUrl),
         pairingToken,
@@ -47,12 +55,17 @@ export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFull
         </header>
 
         <div className="setup-heading">
-          <p className="eyebrow">连接设置</p>
-          <h1>连接到电脑上的 Codex</h1>
+          <p className="eyebrow">{initialDevice ? '编辑设备' : '连接设置'}</p>
+          <h1>{initialDevice ? '编辑电脑连接' : '连接到电脑上的 Codex'}</h1>
           <p className="setup-intro">端点与 API Key 保留在主机端，手机仅保存连接信息。</p>
         </div>
 
         <form onSubmit={handleSubmit} className="setup-form">
+          <label>
+            <span>设备昵称</span>
+            <input value={nickname} onChange={(event) => setNickname(event.target.value)} maxLength={80} placeholder="例如：工作电脑、家中电脑" />
+            <small>留空时使用服务器主机名，可随时修改。</small>
+          </label>
           <label>
             <span>服务器地址</span>
             <input
@@ -88,8 +101,8 @@ export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFull
           {error && <div className="form-error">{error}</div>}
 
           <div className="setup-actions">
-            {onCancel && <button className="secondary-button" type="button" onClick={onCancel}>取消</button>}
-            <button className="primary-button setup-submit" type="submit" disabled={saving}>
+            {onCancel && <button className="secondary-button" type="button" disabled={saving || refreshing} onClick={onCancel}>取消</button>}
+            <button className="primary-button setup-submit" type="submit" disabled={saving || refreshing}>
               {saving ? '正在保存…' : '保存并连接'}
             </button>
           </div>
@@ -98,7 +111,7 @@ export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFull
               <button
                 className="secondary-button"
                 type="button"
-                disabled={refreshing}
+                disabled={saving || refreshing}
                 onClick={async () => {
                   if (!window.confirm('将清空本机所有任务缓存并从 Host 全量重新下载。连接地址和配对令牌会保留。是否继续？')) return;
                   setRefreshing(true);
@@ -125,6 +138,7 @@ export function SetupScreen({ initialConfig, onSaved, onCancel, onForget, onFull
           <ShieldIcon />
           <p>{storageDescription()}</p>
         </div>
+        <UpdatePanel />
       </section>
     </main>
   );

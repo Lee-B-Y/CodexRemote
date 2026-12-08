@@ -69,6 +69,7 @@ public class CodexBackgroundPlugin extends Plugin {
         result.put("running", CodexBackgroundService.isMarkedRunning(getContext()));
         result.put("notificationsGranted", notificationsGranted());
         result.put("sdkInt", Build.VERSION.SDK_INT);
+        result.put("deviceScope", CodexBackgroundService.currentDeviceScope(getContext()));
         call.resolve(result);
     }
 
@@ -84,7 +85,8 @@ public class CodexBackgroundPlugin extends Plugin {
                     call.getString("text"),
                     call.getString("threadId"),
                     defaultValue(call.getString("action"), "openBackground"),
-                    call.getString("serverUrl"));
+                    call.getString("serverUrl"),
+                    call.getString("deviceScope"));
             JSObject result = new JSObject();
             result.put("running", true);
             call.resolve(result);
@@ -110,7 +112,8 @@ public class CodexBackgroundPlugin extends Plugin {
                     call.getString("title"),
                     call.getString("text"),
                     call.getString("threadId"),
-                    call.getString("action"));
+                    call.getString("action"),
+                    call.getString("deviceScope"));
             JSObject result = new JSObject();
             result.put("running", true);
             call.resolve(result);
@@ -136,6 +139,9 @@ public class CodexBackgroundPlugin extends Plugin {
         if (!requireNotifications(call)) {
             return;
         }
+        synchronized (CodexBackgroundService.class) {
+        String deviceScope = requireDeviceScope(call);
+        if (deviceScope == null) return;
         String threadId = requiredThreadId(call);
         if (threadId == null) {
             return;
@@ -162,12 +168,13 @@ public class CodexBackgroundPlugin extends Plugin {
                     id,
                     NotificationCompat.PRIORITY_HIGH,
                     NotificationCompat.CATEGORY_EVENT,
-                    true);
+                    true, deviceScope);
         } catch (RuntimeException error) {
             ledger.removeNotification(id);
             throw error;
         }
         resolveNotification(call, id, "approval", threadId);
+        }
     }
 
     @PluginMethod
@@ -175,6 +182,9 @@ public class CodexBackgroundPlugin extends Plugin {
         if (!requireNotifications(call)) {
             return;
         }
+        synchronized (CodexBackgroundService.class) {
+        String deviceScope = requireDeviceScope(call);
+        if (deviceScope == null) return;
         String threadId = requiredThreadId(call);
         if (threadId == null) {
             return;
@@ -193,12 +203,15 @@ public class CodexBackgroundPlugin extends Plugin {
                 id,
                 NotificationCompat.PRIORITY_HIGH,
                 NotificationCompat.CATEGORY_EVENT,
-                true);
+                true, deviceScope);
         resolveNotification(call, id, "completion", threadId);
+        }
     }
 
     @PluginMethod
     public void cancelNotification(PluginCall call) {
+        synchronized (CodexBackgroundService.class) {
+        if (requireDeviceScope(call) == null) return;
         String kind = call.getString("kind");
         String threadId = call.getString("threadId");
         Integer explicitId = call.getInt("notificationId");
@@ -210,6 +223,7 @@ public class CodexBackgroundPlugin extends Plugin {
         NotificationManagerCompat.from(getContext()).cancel(id);
         new CodexNotificationLedger(getContext()).removeNotification(id);
         call.resolve();
+        }
     }
 
     @PluginMethod
@@ -226,6 +240,15 @@ public class CodexBackgroundPlugin extends Plugin {
         }
         call.reject("Notification permission is required; call requestNotificationPermission first", "NOTIFICATION_PERMISSION_REQUIRED");
         return false;
+    }
+
+    private String requireDeviceScope(PluginCall call) {
+        String deviceScope = call.getString("deviceScope");
+        if (!CodexDeviceNotifications.accepts(getContext(), deviceScope)) {
+            call.reject("Notification belongs to an inactive device", "DEVICE_SCOPE_MISMATCH");
+            return null;
+        }
+        return deviceScope;
     }
 
     private boolean notificationsGranted() {
@@ -255,18 +278,19 @@ public class CodexBackgroundPlugin extends Plugin {
             int notificationId,
             int priority,
             String category,
-            boolean alert) {
+            boolean alert, String deviceScope) {
         CodexNotificationChannels.ensureCreated(getContext());
         Intent activityIntent = new Intent(getContext(), MainActivity.class)
                 .setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        NotificationActionStore.decorate(activityIntent, threadId, action, kind);
+        NotificationActionStore.decorate(activityIntent, threadId, action, kind, deviceScope);
         PendingIntent contentIntent = PendingIntent.getActivity(
                 getContext(),
                 CodexBackgroundService.requestCode(kind, threadId, action),
                 activityIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+        android.os.Bundle extras = new android.os.Bundle(); extras.putString("deviceScope", deviceScope);
         NotificationCompat.Builder builder = new NotificationCompat.Builder(getContext(), channel)
                 .setSmallIcon(R.drawable.ic_codex_notification)
                 .setContentTitle(title)
@@ -278,6 +302,7 @@ public class CodexBackgroundPlugin extends Plugin {
                 .setCategory(category)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(false)
+                .addExtras(extras)
                 .setGroup("codex-thread-" + threadId);
         if (alert && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             builder.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_VIBRATE);
@@ -321,7 +346,8 @@ public class CodexBackgroundPlugin extends Plugin {
         if (explicitId != null) {
             return explicitId;
         }
-        int id = CodexBackgroundService.requestCode(kind, threadId, "notification");
+        int id = CodexBackgroundSocket.notificationId(CodexBackgroundService.currentDeviceScope(getContext())
+                + ":" + kind + ":" + threadId + ":notification");
         return id == 0 ? 1 : id;
     }
 

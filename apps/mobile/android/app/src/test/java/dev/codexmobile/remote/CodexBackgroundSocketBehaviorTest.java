@@ -35,6 +35,8 @@ public class CodexBackgroundSocketBehaviorTest {
         context = ApplicationProvider.getApplicationContext();
         ledger = new CodexNotificationLedger(context);
         ledger.clear();
+        context.getSharedPreferences("codex_mobile_background_service", Context.MODE_PRIVATE).edit()
+                .putString("deviceScope", "test-device").commit();
     }
 
     @After
@@ -57,8 +59,8 @@ public class CodexBackgroundSocketBehaviorTest {
 
     @Test
     public void processRecoveryDropsStaleRequestIdsAndRecreatesOnlyCurrentCoarseWaitingState() throws Exception {
-        int approvalA = CodexBackgroundSocket.notificationId("approval:approval-a");
-        int approvalB = CodexBackgroundSocket.notificationId("approval:approval-b");
+        int approvalA = CodexBackgroundSocket.notificationId("test-device:approval:approval-a");
+        int approvalB = CodexBackgroundSocket.notificationId("test-device:approval:approval-b");
         ledger.setFingerprint("same-session");
         ledger.putApproval("approval-a", "thread");
         ledger.putApproval("approval-b", "thread");
@@ -80,13 +82,13 @@ public class CodexBackgroundSocketBehaviorTest {
         shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS);
         assertEquals(Map.of("thread", "approval"), ledger.attentions());
         assertEquals(Map.of(
-                String.valueOf(CodexBackgroundSocket.notificationId("attention:approval:thread")), "thread"
+                String.valueOf(CodexBackgroundSocket.notificationId("test-device:attention:approval:thread")), "thread"
         ), ledger.notificationIds());
     }
 
     @Test
     public void realtimeApprovalBeforeFirstSnapshotSurvivesRecoveredCleanup() throws Exception {
-        int oldId = CodexBackgroundSocket.notificationId("approval:approval-a");
+        int oldId = CodexBackgroundSocket.notificationId("test-device:approval:approval-a");
         ledger.setFingerprint("same-session");
         ledger.putApproval("approval-a", "thread");
         ledger.putNotification(oldId, "thread");
@@ -103,13 +105,13 @@ public class CodexBackgroundSocketBehaviorTest {
 
         assertEquals(Map.of("approval-b", "thread"), ledger.approvals());
         assertEquals(Map.of(
-                String.valueOf(CodexBackgroundSocket.notificationId("approval:approval-b")), "thread"
+                String.valueOf(CodexBackgroundSocket.notificationId("test-device:approval:approval-b")), "thread"
         ), ledger.notificationIds());
     }
 
     @Test
     public void realtimeInputBeforeFirstSnapshotSurvivesRecoveredCleanup() throws Exception {
-        int oldId = CodexBackgroundSocket.notificationId("attention:approval:thread");
+        int oldId = CodexBackgroundSocket.notificationId("test-device:attention:approval:thread");
         ledger.setFingerprint("same-session");
         ledger.putAttention("thread", "approval");
         ledger.putNotification(oldId, "thread");
@@ -127,13 +129,13 @@ public class CodexBackgroundSocketBehaviorTest {
 
         assertEquals(Map.of("thread", "input"), ledger.attentions());
         assertEquals(Map.of(
-                String.valueOf(CodexBackgroundSocket.notificationId("attention:input:thread")), "thread"
+                String.valueOf(CodexBackgroundSocket.notificationId("test-device:attention:input:thread")), "thread"
         ), ledger.notificationIds());
     }
 
     @Test
     public void credentialSessionResetCannotCarryRecoveredIdsIntoTheNewSession() throws Exception {
-        int oldId = CodexBackgroundSocket.notificationId("approval:shared-request");
+        int oldId = CodexBackgroundSocket.notificationId("test-device:approval:shared-request");
         ledger.setFingerprint("old-session");
         ledger.putApproval("shared-request", "old-thread");
         ledger.putNotification(oldId, "old-thread");

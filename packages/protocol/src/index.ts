@@ -15,6 +15,11 @@ export interface ThreadSummary {
   cwd: string;
   modelProvider: string;
   updatedAt: number;
+  /** Milliseconds since epoch of the most recent user prompt, independent of agent activity. */
+  lastPromptAt?: number;
+  sideChat?: { parentThreadId: string | null; persistent: boolean } | null;
+  historyMode?: "legacy" | "paginated";
+  canCreateSideChat?: boolean;
   status: unknown;
   parentThreadId: string | null;
   agentNickname: string | null;
@@ -140,6 +145,7 @@ export type ClientMessage =
   | { type: "thread.close"; requestId?: string; threadId: string }
   | { type: "thread.history"; requestId?: string; threadId: string; cursor?: string | null; limit?: number; knownTurnIds?: string[] }
   | { type: "thread.start"; requestId?: string; cwd: string; model?: string; modelProvider?: string }
+  | { type: "thread.sidechat.start"; requestId?: string; parentThreadId: string; clientRequestId: string }
   | { type: "thread.compact"; requestId?: string; threadId: string }
   | { type: "thread.settings"; requestId?: string; threadId: string; model?: string; effort?: string; summary?: "auto" | "concise" | "detailed" | "none"; permissionMode?: PermissionMode; collaborationMode?: unknown }
   | { type: "prompt.queue.list"; requestId?: string; threadId?: string }
@@ -181,7 +187,7 @@ export type ServerMessagePayload =
   | { type: "thread"; requestId?: string; thread: unknown; history?: ThreadHistoryPageInfo }
   | { type: "thread.history"; requestId?: string; threadId: string; turns: unknown[]; history: ThreadHistoryPageInfo }
   | { type: "thread.compaction.accepted"; requestId?: string; threadId: string }
-  | { type: "thread.settings.updated"; requestId?: string; threadId: string }
+  | { type: "thread.settings.updated"; requestId?: string; threadId: string; modelSettings?: ThreadModelSettings }
   | { type: "prompt.queue"; requestId?: string; items: PromptQueueItem[] }
   | { type: "prompt.queued"; requestId?: string; threadId: string; item: PromptQueueItem }
   | { type: "prompt.queue.updated"; threadId: string; items: PromptQueueItem[] }
@@ -196,3 +202,10 @@ export type ServerMessagePayload =
   | { type: "error"; requestId?: string; code: string; message: string; detail?: unknown };
 
 export type ServerMessage = ServerMessagePayload & SyncMetadata;
+export interface ThreadModelSettings {
+  threadId: string;
+  model: string | null;
+  effort: string | null;
+  editable: boolean;
+  revision: number;
+}

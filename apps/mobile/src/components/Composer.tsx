@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { ModelOption, SkillOption } from '../types/protocol';
-import { SendIcon, StopIcon } from './Icons';
+import { PlusIcon, SendIcon, StopIcon } from './Icons';
+import { useDraft } from '../hooks/useDraft';
+import { submitDraft, type DraftKey, type DraftSender } from '../lib/draftStore';
+import './ComposerDraft.css';
 
 export type DeliveryMode = 'auto' | 'steer' | 'queue';
 
@@ -26,22 +29,44 @@ interface ComposerProps {
   canInterrupt: boolean;
   models: ModelOption[];
   skills: SkillOption[];
-  onSend: (content: string, files: File[] | undefined, deliveryMode: DeliveryMode) => Promise<boolean> | boolean;
+  draftKey?: DraftKey;
+  onSend: DraftSender;
   onInterrupt: () => void;
 }
 
-export function Composer({ connected, running, onSend, onInterrupt, canInterrupt, models, skills }: ComposerProps) {
-  const [content, setContent] = useState('');
-  const [files, setFiles] = useState<File[]>([]);
+export function Composer({ connected, running, onSend, onInterrupt, canInterrupt, models, skills, draftKey }: ComposerProps) {
+  const draft = useDraft(draftKey);
+  const [localContent, setLocalContent] = useState('');
+  const [localFiles, setLocalFiles] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
-  const [selectedDeliveryMode, setSelectedDeliveryMode] = useState<DeliveryMode>('auto');
+  const [localDeliveryMode, setLocalDeliveryMode] = useState<DeliveryMode>('auto');
+  const [sendError, setSendError] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sendingRef = useRef(false);
+  const localRevisionRef = useRef(0);
+  const content = draft?.snapshot.draft.content ?? localContent;
+  const files = useMemo(() => draft ? draft.session.files(draft.snapshot.draft) : localFiles, [draft?.snapshot.draft.attachments, localFiles]);
+  const selectedDeliveryMode = draft?.snapshot.draft.selectedDeliveryMode ?? localDeliveryMode;
+  const pendingAttempt = draft?.snapshot.attempt;
+  const editingBlocked = Boolean(draft && !draft.snapshot.ready);
+  const sendBlocked = !connected || sending || Boolean(pendingAttempt) || Boolean(draft && (!draft.snapshot.ready || draft.snapshot.error));
+  function setContent(value: string) {
+    if (draft) draft.session.edit({ content: value });
+    else { localRevisionRef.current += 1; setLocalContent(value); }
+  }
+  function setFiles(value: File[]) {
+    if (draft) draft.session.setFiles(value);
+    else { localRevisionRef.current += 1; setLocalFiles(value); }
+  }
+  function setSelectedDeliveryMode(value: DeliveryMode) {
+    if (draft) draft.session.edit({ selectedDeliveryMode: value });
+    else { localRevisionRef.current += 1; setLocalDeliveryMode(value); }
+  }
 
   useEffect(() => {
-    setSelectedDeliveryMode(running ? 'steer' : 'auto');
-  }, [running]);
+    if (!draftKey) setLocalDeliveryMode(running ? 'steer' : 'auto');
+  }, [running, draftKey]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -81,17 +106,23 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
 
   async function submit(event?: FormEvent) {
     event?.preventDefault();
-    if (sendingRef.current || sending || (!content.trim() && files.length === 0)) return;
+    if (sendingRef.current || sendBlocked || (!content.trim() && files.length === 0)) return;
     const deliveryMode = effectiveDeliveryMode(running, selectedDeliveryMode);
     sendingRef.current = true;
     setSending(true);
+    setSendError('');
+    const localRevision = localRevisionRef.current;
     try {
-      if (await onSend(content, files, deliveryMode)) {
-        setContent('');
-        setFiles([]);
-        if (deliveryMode === 'queue') setSelectedDeliveryMode('steer');
+      const outcome = draft ? await submitDraft(draft.session, deliveryMode, onSend) : await onSend(content, files, deliveryMode);
+      if (outcome === true || outcome === 'accepted') {
+        if (!draft && localRevision === localRevisionRef.current) {
+          setLocalContent(''); setLocalFiles([]);
+          if (deliveryMode === 'queue') setLocalDeliveryMode('steer');
+        }
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : '发送状态未确认，请核对会话历史');
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -109,7 +140,7 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
   const deliveryMode = effectiveDeliveryMode(running, selectedDeliveryMode);
   const placeholder = sending
     ? deliveryMode === 'queue' ? '正在加入下一轮…' : '正在上传并发送…'
-    : !connected ? '等待重新连接…'
+    : !connected ? '离线时也可继续编辑草稿，连接后发送…'
       : deliveryMode === 'queue' ? '输入下一轮任务；当前执行不会被打断…'
         : deliveryMode === 'steer' ? '补充要求，引导当前执行…'
           : '向 Codex 下达任务；输入 / 查看命令…';
@@ -117,6 +148,18 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
 
   return (
     <div className="composer-shell">
+      {draft && <div className={`composer-draft-status${draft.snapshot.error ? ' is-error' : ''}`} role="status" aria-live="polite">
+        <span>{draft.snapshot.error ? `草稿尚未保存：${draft.snapshot.error}` : !draft.snapshot.ready ? '正在恢复此会话的草稿…' : draft.snapshot.saving ? '正在保存草稿…' : pendingAttempt && pendingAttempt.state !== 'unknown' ? '正在发送，等待主机确认…' : '草稿已保存在此手机'}</span>
+        {draft.snapshot.error && <button type="button" onClick={() => void draft.session.retrySave().catch(() => undefined)}>重试保存</button>}
+      </div>}
+      {pendingAttempt?.state === 'unknown' && <div className="composer-draft-warning" role="alert">
+        <p>上一条消息的发送结果未确认，系统不会自动重发。请先查看会话历史，核对是否已收到。</p>
+        <div className="composer-draft-actions">
+          <button type="button" onClick={() => void draft?.session.resolveUnknown('accepted').catch(error => setSendError(String(error)))}>历史中已收到</button>
+          <button type="button" onClick={() => void draft?.session.resolveUnknown('not-sent').catch(error => setSendError(String(error)))}>已核对未收到，允许手动重试</button>
+        </div>
+      </div>}
+      {sendError && <div className="composer-draft-warning" role="alert">{sendError}</div>}
       {running && (
         <div className="composer-running-controls">
           <div className="delivery-mode-picker" role="group" aria-label="运行中消息发送方式">
@@ -125,7 +168,7 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
               className={deliveryMode === 'steer' ? 'is-selected' : ''}
               aria-pressed={deliveryMode === 'steer'}
               onClick={() => setSelectedDeliveryMode('steer')}
-              disabled={sending}
+              disabled={editingBlocked}
             >
               <strong>引导当前</strong>
               <small>立即补充要求</small>
@@ -135,7 +178,7 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
               className={`queue-mode-option${deliveryMode === 'queue' ? ' is-selected' : ''}`}
               aria-pressed={deliveryMode === 'queue'}
               onClick={() => setSelectedDeliveryMode('queue')}
-              disabled={sending}
+              disabled={editingBlocked}
             >
               <strong>排队下一轮</strong>
               <small>当前完成后执行</small>
@@ -155,7 +198,7 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
       {suggestions.length > 0 && (
         <div className="command-palette" role="listbox" aria-label="斜杠命令">
           {suggestions.map((option) => (
-            <button key={option.value} type="button" onClick={() => chooseCommand(option.value)}>
+            <button key={option.value} type="button" onClick={() => chooseCommand(option.value)} disabled={editingBlocked}>
               <span className="command-kind">{option.group}</span>
               <span className="command-copy"><strong>{option.title}</strong><small>{option.description}</small></span>
             </button>
@@ -165,7 +208,7 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
       {files.length > 0 && (
         <div className="attachment-strip">
           {files.map((file, index) => (
-            <button key={`${file.name}:${file.size}:${index}`} type="button" onClick={() => setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))}>
+            <button key={`${file.name}:${file.size}:${index}`} type="button" onClick={() => setFiles(files.filter((_, itemIndex) => itemIndex !== index))} disabled={editingBlocked}>
               <span>{file.type.startsWith('image/') ? '图片' : '文件'}</span>
               <strong>{file.name}</strong>
               <small>×</small>
@@ -181,9 +224,9 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
           multiple
           accept="image/*,.txt,.md,.json,.csv,.pdf,.zip"
           onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
-          disabled={!connected || sending}
+          disabled={editingBlocked}
         />
-        <button className="attach-button" type="button" onClick={() => fileInputRef.current?.click()} disabled={!connected || sending} aria-label="上传图片或文件">＋</button>
+        <button className="attach-button" type="button" onClick={() => fileInputRef.current?.click()} disabled={editingBlocked} aria-label="上传图片或文件"><PlusIcon /></button>
         <textarea
           ref={textareaRef}
           value={content}
@@ -201,12 +244,12 @@ export function Composer({ connected, running, onSend, onInterrupt, canInterrupt
           }}
           placeholder={placeholder}
           rows={1}
-          disabled={!connected || sending}
+          disabled={editingBlocked}
         />
         <button
           className={`send-button send-mode-${deliveryMode}`}
           type="submit"
-          disabled={!connected || sending || (!content.trim() && files.length === 0)}
+          disabled={sendBlocked || (!content.trim() && files.length === 0)}
           aria-label={sendLabel}
           title={deliveryMode === 'queue' ? '排队到下一轮' : deliveryMode === 'steer' ? '引导当前执行' : '发送'}
         >

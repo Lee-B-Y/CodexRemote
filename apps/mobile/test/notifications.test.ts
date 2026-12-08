@@ -97,6 +97,28 @@ describe('Android notification initialization', () => {
 });
 
 describe('Android task and attention alerts', () => {
+  it('does not post after the device owner disappears while permissions are loading', async () => {
+    let active=true;
+    let finish!: (value:{display:string})=>void;
+    mocks.checkPermissions.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+    const posting=notifyTurnFinished({threadId:'same-thread',threadTitle:'Old device',status:'completed',deviceScope:'device-a',isCurrent:()=>active});
+    active=false;
+    finish({display:'granted'});
+    await expect(posting).resolves.toBe(false);
+    expect(mocks.notifyCompletion).not.toHaveBeenCalled();
+    expect(mocks.schedule).not.toHaveBeenCalled();
+  });
+
+  it('keeps same-thread notification identities separate across devices', async () => {
+    for(const deviceScope of ['device-a','device-b']) {
+      await notifyTurnFinished({threadId:'same-thread',threadTitle:'Task',status:'completed',deviceScope});
+    }
+    const [first,second]=mocks.notifyCompletion.mock.calls.map(call=>call[0]);
+    expect(first.deviceScope).toBe('device-a');
+    expect(second.deviceScope).toBe('device-b');
+    expect(first.notificationId).not.toBe(second.notificationId);
+  });
+
   it('posts task completion through the audible native completion channel path', async () => {
     await expect(notifyTurnFinished({
       threadId: 'thread-1', threadTitle: 'Build Android', status: 'completed', durationMs: 61_000,
@@ -250,19 +272,19 @@ describe('native foreground-service event listener', () => {
     expect(socketSource).toContain('ping');
     expect(socketSource).not.toContain('turn.start');
     expect(socketSource).not.toContain('prompt.send');
-    expect(serviceSource).toContain('backgroundSocket.start(serverUrl)');
+    expect(serviceSource).toMatch(/backgroundSocket\.start\(serverUrl,\s*requestedScope\)/);
     expect(socketSource).toContain('credentialFingerprint(normalized)');
     expect(socketSource).toContain('clearSessionState()');
     expect(socketSource).toContain('handler.removeCallbacks(reconnectRunnable)');
     expect(socketSource).not.toContain('synchronized void restart(');
     expect(bridgeSource).toContain('serverUrl: config.serverUrl');
-    expect(appSource).toMatch(/config === null[\s\S]*CodexBackground\.stop/);
+    expect(appSource).toMatch(/queue\.invalidate\([\s\S]*CodexBackground\.stop/);
   });
 
   it('restarts the background runtime after permission recovery without letting update create an empty service', () => {
     expect(bridgeSource).toContain('resumeBackgroundRuntime');
     expect(bridgeSource).toContain('CodexBackground.getStatus()');
-    expect(bridgeSource).toMatch(/if \(!status\.running\) return false;[\s\S]*CodexBackground\.update/);
+    expect(bridgeSource).toMatch(/if \(!status\.running \|\| !deviceScope \|\| status\.deviceScope!==deviceScope\) return false;[\s\S]*CodexBackground\.update/);
     expect(appSource).toContain("addListener('appStateChange'");
     expect(appSource).toContain('resumeBackgroundRuntime(config');
     expect(appSource).toContain('Android 后台通知服务未启动');
@@ -276,11 +298,11 @@ describe('native foreground-service event listener', () => {
     expect(socketSource).toContain('thread/status/changed');
     expect(socketSource).toContain('waitingOnUserInput');
     expect(socketSource).toContain('waitingOnApproval');
-    expect(socketSource).toContain('notificationId("approval:" + requestId)');
+    expect(socketSource).toContain('scopedNotificationId("approval:" + requestId)');
     expect(socketSource).toContain('notificationLedger.claimNotification(id, threadId)');
     expect(pluginSource).toContain('ledger.claimNotification(id, threadId)');
-    expect(socketSource).toContain('notificationId("turn:" + threadId + ":" + eventId)');
-    expect(socketSource).toContain('notificationId("attention:" + state + ":" + threadId)');
+    expect(socketSource).toContain('scopedNotificationId("turn:" + threadId + ":" + eventId)');
+    expect(socketSource).toContain('scopedNotificationId("attention:" + state + ":" + threadId)');
     expect(socketSource).toContain('.setOnlyAlertOnce(false)');
     expect(socketSource).toContain('CodexNotificationChannels.playVendorAlertFallback(context, alertKindForChannel(channel))');
     expect(pluginSource).toContain('CodexNotificationChannels.playVendorAlertFallback(getContext(), alertKindForChannel(channel))');
@@ -316,18 +338,31 @@ describe('notification async generation guard', () => {
     const ticket = guard.begin('approval:request');
     let resolveSchedule!: (shown: boolean) => void;
     const scheduled = new Promise<boolean>((resolve) => { resolveSchedule = resolve; });
+    let markStarted!:()=>void;
+    const started=new Promise<void>(resolve=>{markStarted=resolve;});
     let relevant = true;
     let cancelled = 0;
     const result = settleGuardedNotification({
       guard, ticket, queue: new NotificationOperationQueue(), operationKey: 'approval:request',
-      schedule: () => scheduled, isRelevant: () => relevant,
+      schedule: () => {markStarted();return scheduled;}, isRelevant: () => relevant,
       cancel: async () => { cancelled += 1; },
     });
+    await started;
     relevant = false;
     guard.invalidate('approval:request');
     resolveSchedule(true);
     await expect(result).resolves.toBe('stale');
     expect(cancelled).toBe(1);
+  });
+
+  it('does not schedule queued work after its device generation was reset', async () => {
+    const guard=new NotificationGenerationGuard();
+    const ticket=guard.begin('approval:old');
+    const schedule=vi.fn(async()=>true);
+    guard.reset();
+    await expect(settleGuardedNotification({guard,ticket,queue:new NotificationOperationQueue(),operationKey:'approval:old',
+      schedule,isRelevant:()=>true,cancel:async()=>undefined})).resolves.toBe('stale');
+    expect(schedule).not.toHaveBeenCalled();
   });
 
   it('keeps the newest schedule visible when an older schedule resolves last', async () => {

@@ -130,7 +130,7 @@ export class RemoteSocket {
             ? '无法连接主机，请检查手机 Wi-Fi、服务器地址和配对令牌'
             : `连接已关闭（代码 ${event.code}）`);
         this.scheduleReconnect(detail);
-        if (event.code === 1006) void diagnoseConnection(this.options.serverUrl).then(diagnosis=>{
+        if (event.code === 1006) void diagnoseConnection(this.options.serverUrl,this.options.token).then(diagnosis=>{
           if (!this.manuallyClosed && attempt===this.connectionAttempt && !this.welcomed)
             this.options.onPhase('reconnecting', diagnosis+'；正在自动重试');
         }).catch(()=>{});

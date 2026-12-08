@@ -55,6 +55,7 @@ export async function settleGuardedNotification(options: {
   cancel: () => Promise<void>;
 }): Promise<'shown' | 'failed' | 'stale'> {
   return options.queue.run(options.operationKey, async () => {
+    if (!options.guard.isCurrent(options.ticket) || !options.isRelevant()) return 'stale';
     const shown = await options.schedule();
     if (!options.guard.isCurrent(options.ticket) || !options.isRelevant()) {
       if (shown) await options.cancel();

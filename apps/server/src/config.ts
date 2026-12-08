@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { resolveWindowsDesktopCodex } from './windows-runtime.js';
+import { loopbackAppServerUrl } from './app-server-url.js';
 import {
   detectPackagedNodeReplRuntime,
   nodeReplRuntimeConfigArgs,
@@ -16,6 +17,8 @@ export interface ServerConfig {
   allowedOrigins: Set<string>;
   codexBin: string;
   codexArgs: string[];
+  appServerWsUrl?: string;
+  sharedDirectControl?: boolean;
   packagedNodeReplRuntime: PackagedNodeReplRuntime | null;
   codexHome: string;
   serverId: string;
@@ -62,6 +65,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const codexHome = env.CODEX_HOME?.trim() || join(homedir(), ".codex");
   const packagedNodeReplRuntime = detectPackagedNodeReplRuntime({ env });
 
+  const appServerWsUrl = loopbackAppServerUrl(env.CMR_APP_SERVER_WS_URL);
+  if (env.CMR_SHARED_DIRECT_CONTROL === "1" && !appServerWsUrl) {
+    throw new Error("Shared direct control requires an explicit loopback App Server endpoint.");
+  }
+
   return {
     host,
     port,
@@ -72,6 +80,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       ? resolveWindowsDesktopCodex(env.CMR_DESKTOP_INSTALL_DIRECTORY)
       : env.CODEX_BIN ?? "codex",
     codexArgs: nodeReplRuntimeConfigArgs(packagedNodeReplRuntime, codexHome),
+    appServerWsUrl,
+    sharedDirectControl: env.CMR_SHARED_DIRECT_CONTROL === "1",
     packagedNodeReplRuntime,
     codexHome,
     serverId: env.CMR_SERVER_ID ?? `${hostname()}-${randomUUID().slice(0, 8)}`,

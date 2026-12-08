@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
-import { isAbsolute } from "node:path";
+import { readFileSync as readMaintenanceFile } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -11,6 +12,7 @@ import {
   type ServerMessage,
   type SkillOption,
   type ThreadSummary,
+  type ThreadModelSettings,
   type UserInputRequest,
 } from "@codex-mobile/protocol";
 import { authenticateUpgrade, selectedProtocol } from "./auth.js";
@@ -28,9 +30,15 @@ import type { FileTransferManager } from "./file-transfer.js";
 import { GitDiffError, readGitDiff, type GitDiffSnapshot } from "./git-diff.js";
 import { PromptQueueStore, type StoredPromptQueueItem } from "./prompt-queue.js";
 import { SyncJournal, ThreadIndexStore } from "./sync-state.js";
-import { SubmissionLedger, SubmissionLedgerError } from './submission-ledger.js';
+import { SubmissionLedger, SubmissionLedgerError, type SubmissionReservation } from './submission-ledger.js';
 import { readDesktopProjects } from "./desktop-projects.js";
+import {ThreadRecencyReader,latestPromptAt} from './thread-recency.js';
+import { createProjectlessDirectory } from './projectless-directory.js';
 import { asyncUserInputs, nativeUserInput, questionReplyText, validateUserInputAnswers } from "./user-input.js";
+import { AppServerUserInputs } from "./app-server-user-input.js";
+import { createDesktopThread, DESKTOP_DRAFT_NAME } from "./desktop-thread-creator.js";
+import { attachedSideChat, desktopTemporaryThread, discoverAttachedSideChats, indexedSideChatParents, isThreadId, projectSideChatTurns, SIDECHAT_SOURCE_PREFIX } from "./sidechats.js";
+import { createDesktopSideChat, createSharedOwnerSideChat, sharedOwnerHasThread, SideChatCreationStore, SideChatError, verifySideChatHandoff, sideChatNextTurnConfiguration, type SideChatResult } from "./sidechat-creation.js";
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
 
@@ -75,10 +83,18 @@ class GatewayRequestError extends Error {
   }
 }
 
+// Only throw before turn/start or turn/steer has been attempted for this request.
+class SharedSendNotDispatched extends GatewayRequestError {}
+
+function sharedThreadBusy(): SharedSendNotDispatched {
+  return new SharedSendNotDispatched("shared_thread_busy_before_send", "当前会话忙碌或未确认空闲。消息未发送，草稿已保留，请稍后重试。");
+}
+
 const TURN_SUBMISSION_TTL_MS = 10 * 60_000;
 const MAX_TURN_SUBMISSIONS = 1_000;
 const EMPTY_THREAD_INDEX_TTL_MS = 5_000;
 const THREAD_INDEX_TTL_MS = 60_000;
+const DESKTOP_THREAD_SOURCE = "codex-mobile-remote-desktop";
 const THREAD_SOURCE_KINDS = [
   "cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview",
   "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown",
@@ -91,6 +107,9 @@ export class MobileGateway {
   private readonly turnDiffs = new Map<string, string>();
   private readonly desktopThreads = new Map<string, Record<string, unknown>>();
   private readonly nativeInputs = new Map<string, RpcEnvelope>();
+  private readonly appServerInputs = new AppServerUserInputs();
+  private readonly desktopRequiredThreads = new Set<string>();
+  private readonly desktopDraftThreads = new Set<string>();
   private readonly submittedInputs = new Set<string>();
   private readonly attemptedInputQuestions = new Set<string>();
   private readonly threadCwds = new Map<string, string>();
@@ -101,6 +120,7 @@ export class MobileGateway {
   private readonly turnSubmissions = new Map<string, TurnSubmissionEntry>();
   private readonly appServerThreadStatuses = new Map<string, unknown>();
   private readonly appServerCurrentTurnIds = new Map<string, string>();
+  private readonly sharedTurnStarts = new Set<string>();
   private readonly queueDrains = new Map<string, Promise<void>>();
   private readonly desktopQueuedFollowUps = new Map<string, number>();
   private readonly gitDiffs = new Map<string, GitDiffSnapshot>();
@@ -109,6 +129,20 @@ export class MobileGateway {
   private readonly socketThreads = new WeakMap<WebSocket, Set<string>>();
   private threadIndexLoad: Promise<void> | null = null;
   private threadIndexLoadedAt = 0;
+  private readonly promptTimes:ThreadRecencyReader;
+  private readonly knownPromptTimes=new Map<string,number>();
+  private readonly attachedThreads = new Map<string, Record<string, unknown>>();
+  private readonly attachmentScanTimes = new Map<string, number>();
+  private readonly attachmentScans = new Map<string, Promise<void>>();
+  private sideChatCreations: Promise<SideChatCreationStore> | null = null;
+  private sideChatCreationStore: SideChatCreationStore | null = null;
+  private readonly pendingSideChatSetup = new Set<string>();
+  private readonly sideChatHistoryCursors = new Map<string, Set<string>>();
+  private readonly archivedThreadIds = new Set<string>();
+  private modelSettingsRevision = 0;
+  private readonly modelSettingsPoll?: NodeJS.Timeout;
+  private readonly modelSettingsReads = new Set<string>();
+  private readonly lastBroadcastModelSettings = new Map<string, ThreadModelSettings>();
 
   constructor(
     private readonly bridge: AppServerBridge,
@@ -117,18 +151,25 @@ export class MobileGateway {
     private readonly files?: FileTransferManager,
     private readonly promptQueue?: PromptQueueStore,
     private readonly submissionLedger?: SubmissionLedger,
+    private readonly desktopThreadCreator = (params: Record<string, unknown>) => createDesktopThread(config, params),
   ) {
+    this.promptTimes=new ThreadRecencyReader(config.codexHome);
     this.wss = new WebSocketServer({
       noServer: true,
       handleProtocols: selectedProtocol,
     });
     this.wss.on("connection", (socket) => this.onConnection(socket));
+    if (this.usesSharedDirectControl) {
+      // Some App Server builds update the thread state without broadcasting the change.
+      this.modelSettingsPoll = setInterval(() => this.pollSharedModelSettings(), 2_000);
+      this.modelSettingsPoll.unref();
+    }
     bridge.on("ready", () => {
       this.threadIndexLoadedAt = 0;
       this.broadcast({ type: "status", codexReady: true });
     });
     bridge.on("offline", (error: Error) => {
-      const inputThreads = new Set([...this.nativeInputs.values()].map(input => String(input.params?.threadId ?? "")));
+      const inputThreads = new Set([...this.appServerInputs.clear(), ...[...this.nativeInputs.values()].map(input => String(input.params?.threadId ?? ""))]);
       this.nativeInputs.clear();
       for (const threadId of inputThreads) this.broadcastUserInputs(threadId);
       for (const [requestId, approval] of this.approvals) {
@@ -152,6 +193,20 @@ export class MobileGateway {
       "notification",
       (message: { method: string; params?: unknown }) => {
         const params = asRecord(message.params);
+        const modelThreadId = typeof params?.threadId === "string" ? params.threadId : undefined;
+        if (modelThreadId && (this.usesSharedDirectControl ||
+            (!this.desktopIpc?.hasOwner(modelThreadId) && !this.desktopControlUncertain(modelThreadId)))) {
+          if (message.method === "thread/settings/updated") {
+            const settings = this.snapshotModelSettings(modelThreadId, asRecord(params?.threadSettings), true);
+            this.broadcastModelSettings(settings);
+          } else if (message.method === "thread/status/changed") {
+            this.refreshSubscribedModelSettings(modelThreadId);
+          }
+        }
+        if (params && typeof params.threadId === "string" && !this.desktopIpc?.hasOwner(params.threadId) && !this.desktopIpc?.isControlStateUncertain?.(params.threadId)) {
+          this.appServerInputs.observe(message.method, params);
+          if (["turn/started", "turn/completed", "item/started", "item/completed", "thread/status/changed"].includes(message.method)) this.broadcastUserInputs(params.threadId);
+        }
         if (
           message.method === "thread/status/changed" &&
           typeof params?.threadId === "string"
@@ -257,8 +312,14 @@ export class MobileGateway {
     desktopIpc?.on("snapshot", (thread: Record<string, unknown>) => {
       const id = typeof thread.id === "string" ? thread.id : null;
       if (!id) return;
+      if (this.archivedThreadIds.has(id)) return;
+      this.appServerInputs.release(id);
       const wasDesktopActive = conversationIsActive(this.desktopThreads.get(id));
       this.desktopThreads.set(id, thread);
+      if (!this.usesSharedDirectControl && this.desktopIpc?.hasOwner(id)) {
+        this.broadcastModelSettings(this.snapshotModelSettings(id, thread, true));
+      }
+      this.rememberSideChat(thread);
       if (!conversationIsActive(thread)) {
         const latestTurn = asRecord(canonicalTurns(thread).at(-1));
         const latestStatus = String(latestTurn?.status ?? "").toLowerCase();
@@ -270,7 +331,7 @@ export class MobileGateway {
         if (wasDesktopActive && !this.isThreadActive(id)) void this.refreshThreadDiff(id, true);
       }
       if (typeof thread.cwd === "string" && isAbsoluteHostPath(thread.cwd)) this.threadCwds.set(id, thread.cwd);
-      this.upsertThreadSummary({ ...toThreadSummary(thread), status: this.mergedThreadStatus(id, thread.threadRuntimeStatus ?? thread.status) });
+      this.upsertThreadSummary({ ...this.summarizeThread({ ...this.attachedThreads.get(id), ...thread }), status: this.mergedThreadStatus(id, thread.threadRuntimeStatus ?? thread.status) });
       this.syncDesktopApprovals(id, thread);
       this.broadcastUserInputs(id);
       const liveThread = projectDesktopLiveThread(this.projectThreadRuntimeStatus(thread));
@@ -320,6 +381,7 @@ export class MobileGateway {
           ? params.threadId
           : null;
       if (!threadId) return;
+      this.forgetCachedSideChat(threadId);
       const change = this.threadIndex.remove(threadId);
       if (change)
         this.broadcast({
@@ -330,7 +392,9 @@ export class MobileGateway {
           removedIds: [threadId],
         });
     });
-    desktopIpc?.on("threadUnarchived", () => {
+    desktopIpc?.on("threadUnarchived", (params: Record<string, unknown>) => {
+      const id = params?.conversationId ?? params?.threadId;
+      if (typeof id === "string") this.archivedThreadIds.delete(id);
       void this.refreshThreadIndexBroadcast().catch((error) =>
         console.warn("[desktop-ipc] failed to refresh unarchived thread", error),
       );
@@ -443,6 +507,7 @@ export class MobileGateway {
   }
 
   close(): void {
+    clearInterval(this.modelSettingsPoll);
     for (const socket of this.wss.clients)
       socket.close(1001, "server shutdown");
     this.wss.close();
@@ -531,10 +596,21 @@ export class MobileGateway {
       return;
     }
 
+    this.windowsRequests++;
     try {
+      if (this.windowsMaintenanceStatus().paused && message.type !== "ping")
+        throw new GatewayRequestError("maintenance_pending", "Windows 正在维护，请稍后重试。");
+      if (!["ping", "projects.list", "models.list", "skills.list"].includes(message.type)) await this.loadSideChatCreations();
       if ('threadId' in message && typeof message.threadId === 'string'
-        && ['turn.start','turn.interrupt','thread.settings','thread.compact','prompt.queue.resume'].includes(message.type))
+        && ['turn.start','turn.interrupt','thread.settings','thread.compact','prompt.queue.resume','user-input.answer'].includes(message.type)) {
+        await this.loadSideChatCreations();
         this.assertControlState(message.threadId);
+        if (this.usesSharedDirectControl) {
+          if (message.type === "prompt.queue.resume" || (message.type === "turn.start" && message.deliveryMode === "queue"))
+            throw new GatewayRequestError("queue_unavailable", "共享 App Server 模式暂不支持手机自动排队，请逐条发送。");
+          if (message.type !== "turn.start") await this.readSharedLoadedThread(message.threadId);
+        }
+      }
       switch (message.type) {
         case "ping":
           this.send(socket, { type: "pong", id: message.id });
@@ -551,6 +627,7 @@ export class MobileGateway {
             const thread = await this.desktopIpc.openConversation(threadId, "local", 2_500, false);
             if (thread && this.desktopIpc.hasOwner(threadId)) this.desktopThreads.set(threadId, thread);
           }
+          await this.refreshAppServerUserInputs(threadId);
           this.sendUserInputs(socket, threadId, message.requestId);
           break;
         }
@@ -624,13 +701,13 @@ export class MobileGateway {
         }
         case "thread.open": {
           const threadId = requiredString(message.threadId, "threadId");
+          await this.loadSideChatCreations();
           this.socketThreads.get(socket)?.add(threadId);
           await this.openThreadPage(
             socket,
             threadId,
             message.requestId,
             message.historyLimit,
-            message.knownTurnIds,
           );
           break;
         }
@@ -648,13 +725,16 @@ export class MobileGateway {
             message.requestId,
             message.cursor,
             message.limit,
-            message.knownTurnIds,
           );
           break;
         }
         case "thread.start": {
-          const cwd = requiredAbsolutePath(message.cwd, "cwd");
-          const result = await this.bridge.request("thread/start", {
+          const handoff = !this.usesSharedDirectControl && this.desktopIpc?.canAdopt === true;
+          if (handoff && !this.desktopIpc!.ready) throw new GatewayRequestError("desktop_handoff_pending", "Desktop IPC 尚未就绪；恢复后再新建任务。");
+          const cwd = message.cwd == null || (typeof message.cwd === 'string' && !message.cwd.trim())
+            ? await createProjectlessDirectory()
+            : requiredAbsolutePath(message.cwd, "cwd");
+          const startParams = {
             cwd,
             ...(message.model ? { model: message.model } : {}),
             ...(message.modelProvider
@@ -662,17 +742,85 @@ export class MobileGateway {
               : {}),
             approvalPolicy: "on-request",
             sandbox: "workspace-write",
-            threadSource: "codex-mobile-remote",
-          });
+            threadSource: handoff ? DESKTOP_THREAD_SOURCE : "codex-mobile-remote",
+            ...(handoff ? { historyMode: "paginated" } : {}),
+          };
+          const result = handoff ? await this.desktopThreadCreator(startParams) : await this.bridge.request("thread/start", startParams);
           const startedThread = asRecord(asRecord(result)?.thread);
           const startedId =
             typeof startedThread?.id === "string" ? startedThread.id : null;
-          if (startedId) this.threadCwds.set(startedId, cwd);
+          if (startedId) {
+            this.socketThreads.get(socket)?.add(startedId);
+            this.threadCwds.set(startedId, cwd);
+            this.upsertThreadSummary(this.summarizeThread(startedThread!));
+            if (handoff) {
+              this.desktopRequiredThreads.add(startedId);
+              this.desktopDraftThreads.add(startedId);
+              await this.adoptDesktopThread(startedId);
+            } else this.appServerInputs.acquire(startedId, startedThread!);
+          }
           this.send(socket, {
             type: "thread",
             requestId: message.requestId,
             thread: result,
           });
+          if (startedId) this.sendModelSettings(socket, startedId);
+          break;
+        }
+        case "thread.sidechat.start": {
+          if (this.usesSharedDirectControl || !this.desktopIpc?.canAdopt) throw new SideChatError("sidechat_unsupported", "此电脑没有可用的 Windows Desktop 接管入口，无法安全创建持久侧聊。");
+          const requestedParent = requiredString(message.parentThreadId, "parentThreadId");
+          const parentRead = await this.bridge.request("thread/read", { threadId: requestedParent, includeTurns: false });
+          const requestedMetadata = threadMetadataFromPayload(parentRead, requestedParent);
+          const relation = attachedSideChat({ ...requestedMetadata, ...this.desktopThreads.get(requestedParent) });
+          if (relation && !relation.parentThreadId) throw new SideChatError("sidechat_parent_unknown", "此侧聊的父会话尚未确认，请先打开原主会话。");
+          const parentId = relation?.parentThreadId ?? requestedParent;
+          const clientRequestId = requiredString(message.clientRequestId, "clientRequestId");
+          const store = await this.loadSideChatCreations();
+          const previous = store.findRequest(clientRequestId);
+          if (previous && previous.parentId !== parentId) throw new SideChatError("idempotency_conflict", "同一创建标识不能用于另一父会话。");
+          if (previous?.phase === "ready" && previous.childId) {
+            // Transport retries return the existing result without reapplying
+            // initial settings the user may deliberately have changed later.
+            const read = await this.bridge.request("thread/read", { threadId: previous.childId, includeTurns: false });
+            const thread = this.projectSideChatThread({ ...threadMetadataFromPayload(read, previous.childId), ...this.desktopThreads.get(previous.childId) });
+            this.desktopRequiredThreads.add(previous.childId);
+            this.pendingSideChatSetup.delete(previous.childId);
+            this.socketThreads.get(socket)?.add(previous.childId);
+            this.rememberSideChat(thread);
+            this.upsertThreadSummary(this.summarizeThread(thread));
+            this.send(socket, { type: "thread", requestId: message.requestId, thread: { thread } });
+            break;
+          }
+          if (!this.bridge.sharedOwnerMode && !previous?.childId && previous?.phase !== "fork-sent") throw new SideChatError("sidechat_creation_unavailable", "当前 Desktop 没有可安全调用的持久侧聊创建接口；请在 Desktop 创建侧聊，手机可发现并分组显示。");
+          if (!this.desktopIpc.ready) throw new SideChatError("desktop_handoff_pending", "Desktop IPC 尚未就绪；恢复后以原创建标识重试。");
+          let parentContext: Record<string, unknown> | undefined;
+          if (!previous?.parentSafety || !previous.forkOverrides) {
+            parentContext = await this.desktopIpc.openConversation(parentId, "local", 2_500, false) ?? undefined;
+            if (!parentContext || !this.desktopIpc.hasOwner(parentId)) throw new SideChatError("sidechat_parent_config_unknown", "请先在 Desktop 打开父会话，以核实实际权限和模型；未使用辅助进程恢复父会话。");
+          }
+          const create = this.bridge.sharedOwnerMode ? createSharedOwnerSideChat : createDesktopSideChat;
+          const created = await create(this.config, parentId, clientRequestId, store, {
+            parentContext,
+            request: (method, params) => this.bridge.request(method, params),
+            isDesktopOwned: id => this.desktopIpc?.hasOwner(id) === true,
+            onChild: thread => {
+              if (typeof thread.id !== "string") return;
+              this.desktopRequiredThreads.add(thread.id);
+              this.pendingSideChatSetup.add(thread.id);
+              this.knownPromptTimes.set(thread.id, store.findChild(thread.id)?.actualPromptAt ?? 0);
+              this.rememberSideChat(thread);
+              this.upsertThreadSummary(this.summarizeThread(thread));
+            },
+          });
+          const childId = String(created.thread.id);
+          this.socketThreads.get(socket)?.add(childId);
+          const desktop = await this.confirmSideChatHandoff(store, childId, await this.adoptDesktopThread(childId), created);
+          const thread = this.projectSideChatThread({ ...created.thread, ...desktop, attachedToThreadId: parentId, turns: [] });
+          this.rememberSideChat(thread);
+          this.upsertThreadSummary(this.summarizeThread(thread));
+          this.attachmentScanTimes.delete(parentId);
+          this.send(socket, { type: "thread", requestId: message.requestId, thread: { thread } });
           break;
         }
         case "thread.compact": {
@@ -703,8 +851,20 @@ export class MobileGateway {
               ? { collaborationMode: message.collaborationMode }
               : {}),
           };
-          if (this.desktopIpc?.hasOwner(threadId))
-            await this.desktopIpc.updateThreadSettings(
+          const changesModel = Boolean(message.model || message.effort);
+          const desktopOwned = !this.usesSharedDirectControl && this.desktopIpc?.hasOwner(threadId) === true;
+          const owner = desktopOwned ? this.desktopIpc?.controlIdentity(threadId) : undefined;
+          const before = changesModel ? await this.readModelSettings(threadId) : undefined;
+          if (before && !before.editable)
+            throw new GatewayRequestError("model_settings_unavailable", "电脑尚未确认会话设置，暂时无法修改。");
+          if (changesModel) {
+            this.assertControlState(threadId);
+            if (!this.usesSharedDirectControl && (
+              desktopOwned ? !owner || this.desktopIpc?.controlIdentity(threadId) !== owner : this.desktopIpc?.hasOwner(threadId)
+            )) throw new GatewayRequestError("model_settings_unavailable", "会话的控制端已变化，请刷新后再试。");
+          }
+          if (desktopOwned)
+            await this.desktopIpc!.updateThreadSettings(
               threadId,
               threadSettings,
             );
@@ -713,11 +873,16 @@ export class MobileGateway {
               threadId,
               ...threadSettings,
             });
+          const modelSettings = changesModel
+            ? await this.confirmModelSettings(threadId, message.model, message.effort, desktopOwned)
+            : undefined;
           this.send(socket, {
             type: "thread.settings.updated",
             requestId: message.requestId,
             threadId,
+            modelSettings,
           });
+          if (modelSettings) this.broadcastModelSettings(modelSettings);
           break;
         }
         case "thread.diff.get": {
@@ -753,6 +918,7 @@ export class MobileGateway {
           break;
         }
         case "prompt.queue.promote": {
+          if (this.usesSharedDirectControl) throw new GatewayRequestError("queue_unavailable", "共享 App Server 模式暂不支持手机队列投递，请逐条发送。");
           if (!this.promptQueue) throw new GatewayRequestError("queue_unavailable", "提示词队列未启用。");
           const itemId = requiredString(message.itemId, "itemId");
           const stored = this.promptQueue.get(itemId);
@@ -911,10 +1077,30 @@ export class MobileGateway {
         type: "error",
         requestId: "requestId" in message ? message.requestId : undefined,
         code:
-          error instanceof GatewayRequestError ? error.code : "request_failed",
+          error instanceof GatewayRequestError || error instanceof SideChatError ? error.code : "request_failed",
         message: error instanceof Error ? error.message : "Request failed",
       });
+    } finally {
+      this.windowsRequests--;
     }
+  }
+
+  private windowsRequests = 0;
+
+  windowsMaintenanceStatus(): { paused: boolean; idle: boolean } {
+    const file = process.env.CMR_WINDOWS_MAINTENANCE_LEASE;
+    let paused = false;
+    if (file) {
+      try {
+        const { expires } = JSON.parse(readMaintenanceFile(file, "utf8"));
+        paused = Number.isFinite(expires) && expires > Date.now();
+      } catch { /* Lease is optional outside Windows maintenance. */ }
+    }
+    const idle = this.windowsRequests === 0 && this.queueDrains.size === 0 && this.approvals.size === 0
+      && this.appServerCurrentTurnIds.size === 0
+      && ![...this.appServerThreadStatuses.values()].some(status => statusType(status) === "active")
+      && ![...this.desktopThreads.values()].some(conversationIsActive);
+    return { paused, idle };
   }
 
   private async refreshThreadDiff(threadId: string, broadcast: boolean): Promise<GitDiffSnapshot> {
@@ -940,8 +1126,159 @@ export class MobileGateway {
   }
 
   private assertControlState(threadId: string): void {
-    if (this.desktopIpc?.isControlStateUncertain?.(threadId) || (this.desktopIpc?.supported && !this.desktopIpc.ready))
+    if (this.pendingSideChatSetup.has(threadId))
+      throw new GatewayRequestError("sidechat_setup_pending", "侧聊已保存，但角色边界或 Desktop 权限交接尚未确认；请刷新或以原创建标识找回，未启动辅助执行。");
+    if (this.usesSharedDirectControl) {
+      this.assertAppServerReady();
+      return;
+    }
+    if (this.desktopRequiredThreads.has(threadId) && (!this.desktopIpc?.ready || !this.desktopIpc.hasOwner(threadId)))
+      throw new GatewayRequestError("desktop_handoff_pending", "此会话等待 Desktop 接管；请在电脑打开该会话后刷新，未启动另一份任务。");
+    if (this.desktopControlUncertain(threadId))
       throw new GatewayRequestError('submission_state_unknown','桌面 Desktop IPC 状态不确定，已暂停控制；刷新历史并等待 owner 恢复，未启动第二份任务。');
+  }
+
+  private desktopControlUncertain(threadId: string): boolean {
+    return this.desktopIpc?.isControlStateUncertain?.(threadId) === true
+      || (this.desktopIpc?.supported === true && !this.desktopIpc.ready);
+  }
+
+  private get usesSharedDirectControl(): boolean {
+    return this.config.sharedDirectControl === true && this.bridge.sharedOwnerMode === true;
+  }
+
+  private snapshotModelSettings(threadId: string, thread: Record<string, unknown> | null, owned: boolean, revision = ++this.modelSettingsRevision): ThreadModelSettings {
+    const latest = asRecord(thread?.latestThreadSettings);
+    const model = latest?.model ?? thread?.latestModel ?? thread?.model;
+    const effort = latest && "effort" in latest ? latest.effort
+      : thread && "latestReasoningEffort" in thread ? thread.latestReasoningEffort
+      : thread && "reasoningEffort" in thread ? thread.reasoningEffort : thread?.effort;
+    return {
+      threadId, revision,
+      model: typeof model === "string" ? model : null,
+      effort: typeof effort === "string" ? effort : null,
+      editable: owned && typeof model === "string",
+    };
+  }
+
+  private async readModelSettings(threadId: string): Promise<ThreadModelSettings> {
+    const revision = ++this.modelSettingsRevision;
+    if (!this.usesSharedDirectControl && this.desktopIpc?.ready && this.desktopIpc.hasOwner(threadId))
+      return this.snapshotModelSettings(threadId, this.desktopIpc.getConversation(threadId) ?? null, true, revision);
+    const result = await this.bridge.request("thread/read", { threadId, includeTurns: false });
+    const thread = asRecord(asRecord(result)?.thread);
+    const status = statusType(thread?.status);
+    const owned = this.bridge.ready && (this.usesSharedDirectControl ||
+      (!this.desktopControlUncertain(threadId) && !this.desktopRequiredThreads.has(threadId)));
+    return this.snapshotModelSettings(threadId, thread?.id === threadId ? threadMetadataFromPayload(result, threadId) : null,
+      owned && (status === "idle" || status === "active"), revision);
+  }
+
+  private async confirmModelSettings(threadId: string, model: string | undefined, effort: string | undefined, desktopOwned: boolean): Promise<ThreadModelSettings> {
+    // Desktop's IPC acknowledgment can arrive before its state broadcast.
+    for (let attempt = 0; attempt < (desktopOwned ? 10 : 1); attempt++) {
+      const settings = await this.readModelSettings(threadId);
+      if (settings.editable && (!model || model === settings.model) && (!effort || effort === settings.effort))
+        return settings;
+      if (!desktopOwned || !this.desktopIpc?.hasOwner(threadId)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new GatewayRequestError("model_settings_unconfirmed", "电脑未确认这次设置，请刷新会话查看实际值。");
+  }
+
+  private refreshSubscribedModelSettings(threadId: string): void {
+    if (![...this.wss.clients].some(socket => this.socketThreads.get(socket)?.has(threadId))) return;
+    this.refreshModelSettings(threadId);
+  }
+
+  private refreshModelSettings(threadId: string): void {
+    if (this.modelSettingsReads.has(threadId)) return;
+    this.modelSettingsReads.add(threadId);
+    void this.readModelSettings(threadId).then(settings => this.broadcastModelSettings(settings))
+      .catch(() => {}).finally(() => this.modelSettingsReads.delete(threadId));
+  }
+
+  private pollSharedModelSettings(): void {
+    if (!this.bridge.ready) return;
+    const subscribed = new Set<string>();
+    for (const socket of this.wss.clients) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      for (const threadId of this.socketThreads.get(socket) ?? []) subscribed.add(threadId);
+    }
+    for (const threadId of this.lastBroadcastModelSettings.keys()) {
+      if (!subscribed.has(threadId)) this.lastBroadcastModelSettings.delete(threadId);
+    }
+    for (const threadId of subscribed) this.refreshModelSettings(threadId);
+  }
+
+  private sendModelSettings(socket: WebSocket, threadId: string): void {
+    void this.readModelSettings(threadId).then(settings => {
+      if (this.socketThreads.get(socket)?.has(threadId))
+        this.send(socket, { type: "event", method: "codexremote/modelSettings", params: settings });
+    }).catch(() => {});
+  }
+
+  private broadcastModelSettings(settings: ThreadModelSettings): void {
+    const previous = this.lastBroadcastModelSettings.get(settings.threadId);
+    if (previous && (previous.revision > settings.revision ||
+        (previous.model === settings.model && previous.effort === settings.effort && previous.editable === settings.editable))) return;
+    this.lastBroadcastModelSettings.set(settings.threadId, settings);
+    this.broadcastThread(settings.threadId, { type: "event", method: "codexremote/modelSettings", params: settings });
+  }
+
+  private async readSharedLoadedThread(threadId: string): Promise<Record<string, unknown>> {
+    this.assertAppServerReady();
+    if (!(await sharedOwnerHasThread((method, params) => this.bridge.request(method, params), threadId)))
+      throw new GatewayRequestError("shared_thread_not_loaded", "请先在共享模式的 Codex 桌面打开此会话，再从手机发送。");
+    const payload = await this.bridge.request("thread/read", { threadId, includeTurns: false });
+    const thread = asRecord(asRecord(payload)?.thread);
+    if (thread?.id !== threadId || !this.bridge.ready)
+      throw new GatewayRequestError("submission_state_unknown", "共享 App Server 未确认会话状态，请刷新历史后再试。");
+    return thread;
+  }
+
+  private async prepareSharedMainThread(threadId: string): Promise<void> {
+    if (await sharedOwnerHasThread((method, params) => this.bridge.request(method, params), threadId)) return;
+
+    const saved = asRecord(asRecord(await this.bridge.request("thread/read", { threadId, includeTurns: false }))?.thread);
+    const source = asRecord(saved?.source);
+    if (saved?.id !== threadId || saved.ephemeral === true || saved.archived === true || this.archivedThreadIds.has(threadId)
+      || saved.attachedToThreadId || attachedSideChat(saved) || saved.parentThreadId
+      || source?.subAgent || source?.sub_agent
+      || (typeof saved.threadSource === "string" && saved.threadSource.startsWith(SIDECHAT_SOURCE_PREFIX))) {
+      throw new SharedSendNotDispatched("shared_thread_resume_failed", "无法确认这是已保存的主会话。消息未发送，草稿已保留。");
+    }
+    if (statusType(saved.status) === "active") throw sharedThreadBusy();
+    if (!this.bridge.ready) throw new Error("Shared App Server disconnected before resume");
+    const resumed = asRecord(await this.bridge.request("thread/resume", { threadId, excludeTurns: true }));
+    if (asRecord(resumed?.thread)?.id !== threadId) throw new Error("Shared App Server did not confirm the original thread");
+  }
+
+  private async startSharedTurn(threadId: string, turnParams: Record<string, unknown>): Promise<unknown> {
+    if (this.sharedTurnStarts.has(threadId)) throw sharedThreadBusy();
+    this.sharedTurnStarts.add(threadId);
+    try {
+      // Keep the idle check beside dispatch. The desktop can join while resume or disk I/O is pending.
+      try {
+        await this.prepareSharedMainThread(threadId);
+        const thread = await this.readSharedLoadedThread(threadId);
+        if (statusType(thread.status) !== "idle" || this.appServerThreadIsActive(threadId)) throw sharedThreadBusy();
+      } catch (error) {
+        if (error instanceof SharedSendNotDispatched) throw error;
+        console.warn("[shared-app-server] cannot confirm thread before sending", threadId, error);
+        throw new SharedSendNotDispatched("shared_thread_resume_failed", "共享 App Server 未能恢复或确认原会话。消息未发送，草稿已保留，可稍后重试。");
+      }
+      try {
+        const result = await this.bridge.request("turn/start", turnParams);
+        this.rememberAppServerStartedTurn(threadId, result);
+        return result;
+      } catch (error) {
+        console.warn("[shared-app-server] turn submission not confirmed", threadId, error);
+        throw new GatewayRequestError("submission_state_unknown", "发送结果未确认，草稿已保留。请刷新会话历史核对，系统不会自动重发。");
+      }
+    } finally {
+      this.sharedTurnStarts.delete(threadId);
+    }
   }
 
   private async submitPreparedTurn(
@@ -954,6 +1291,13 @@ export class MobileGateway {
     const result = await this.submitTurnIdempotently(threadId, clientUserMessageId, JSON.stringify(turnParams), async () => {
       // Persistence yields: authority and activity may have changed while waiting for disk.
       this.assertControlState(threadId);
+      if (this.usesSharedDirectControl) {
+        if (deliveryMode === "steer") {
+          await this.readSharedLoadedThread(threadId);
+          return this.steerCurrentTurn(threadId, turnParams);
+        }
+        return this.startSharedTurn(threadId, turnParams);
+      }
       const desktopOwned = this.desktopIpc?.hasOwner(threadId) === true;
       if (deliveryMode === "steer") return this.steerCurrentTurn(threadId, turnParams);
       if (!desktopOwned) {
@@ -974,8 +1318,19 @@ export class MobileGateway {
         }
         throw error;
       }
-    });
+    }, this.usesSharedDirectControl && deliveryMode === "auto");
+    if (this.desktopDraftThreads.delete(threadId)) void this.nameDesktopDraft(threadId, turnParams).catch(error => console.warn("[desktop-ipc] draft title update failed", threadId, error));
     return result;
+  }
+
+  private async nameDesktopDraft(threadId: string, params: Record<string, unknown>): Promise<void> {
+    const stored = threadMetadataFromPayload(await this.bridge.request("thread/read", { threadId, includeTurns: false }), threadId);
+    // Respect a title already edited on Desktop while the draft was open.
+    if (stored.name !== DESKTOP_DRAFT_NAME) return;
+    const text = (Array.isArray(params.input) ? params.input : []).flatMap(value => {
+      const item = asRecord(value); return item?.type === "text" && typeof item.text === "string" ? [item.text] : [];
+    }).join(" ").replace(/\s+/g, " ").trim();
+    if (text) await this.bridge.request("thread/name/set", { threadId, name: Array.from(text).slice(0, 80).join("") });
   }
 
   private assertAppServerReady(): void {
@@ -1009,6 +1364,7 @@ export class MobileGateway {
     const outer = asRecord(value);
     const turn = asRecord(outer?.turn) ?? outer;
     const turnId = typeof turn?.id === "string" ? turn.id : typeof turn?.turnId === "string" ? turn.turnId : null;
+    if (turnId && turn) this.appServerInputs.observe("turn/started", { threadId, turn });
     if (turnId) this.appServerCurrentTurnIds.set(threadId, turnId);
     const previous = asRecord(this.appServerThreadStatuses.get(threadId));
     this.appServerThreadStatuses.set(threadId, {
@@ -1067,11 +1423,12 @@ export class MobileGateway {
 
   private projectThreadRuntimeStatus(thread: Record<string, unknown>): Record<string, unknown> {
     const status = this.mergedThreadStatus(String(thread.id ?? ""), thread.threadRuntimeStatus ?? thread.status);
-    return { ...thread, status, threadRuntimeStatus: status };
+    return { ...this.projectSideChatThread(thread), status, threadRuntimeStatus: status,lastPromptAt:this.withPromptTime(this.summarizeThread(thread)).lastPromptAt };
   }
 
   private scheduleQueueDrain(threadId: string): void {
-    if (!this.promptQueue || this.queueDrains.has(threadId)) return;
+    if (this.windowsMaintenanceStatus().paused) return;
+    if (this.usesSharedDirectControl || !this.promptQueue || this.queueDrains.has(threadId)) return;
     const drain = Promise.resolve().then(() => this.drainPromptQueue(threadId)).catch((error) => {
       console.warn("[prompt-queue] drain", threadId, error);
     }).finally(() => {
@@ -1173,6 +1530,7 @@ export class MobileGateway {
     clientUserMessageId: string | undefined,
     fingerprint: string,
     submit: () => Promise<unknown>,
+    releaseOnSharedPreSendFailure = false,
   ): Promise<unknown> {
     if (!clientUserMessageId) return submit();
     this.pruneTurnSubmissions();
@@ -1188,12 +1546,29 @@ export class MobileGateway {
       return existing.promise;
     }
     const promise = Promise.resolve().then(async()=>{
-      try { await this.submissionLedger?.reserve(key, fingerprint); }
+      // A retry can refer to an earlier process's submission. Check the durable
+      // record before issuing any definite "not sent" result for this identity.
+      let reservation: SubmissionReservation | undefined;
+      try {
+        if (releaseOnSharedPreSendFailure) reservation = await this.submissionLedger?.reserveBatch([key], fingerprint);
+        else await this.submissionLedger?.reserve(key, fingerprint);
+      }
       catch(error) {
         if(error instanceof SubmissionLedgerError)throw new GatewayRequestError(error.code,error.message);
         throw error;
       }
-      return submit();
+      try { return await submit(); }
+      catch (error) {
+        if (releaseOnSharedPreSendFailure && error instanceof SharedSendNotDispatched) {
+          try { await reservation?.release(); }
+          catch (releaseError) {
+            console.warn("[shared-app-server] could not release unused submission", releaseError);
+            throw new GatewayRequestError("submission_state_unknown", "无法确认发送记录。草稿已保留，请核对会话历史后再试。");
+          }
+          if (this.turnSubmissions.get(key)?.promise === promise) this.turnSubmissions.delete(key);
+        }
+        throw error;
+      }
     });
     this.turnSubmissions.set(key, {
       fingerprint,
@@ -1225,6 +1600,8 @@ export class MobileGateway {
     }
     if (this.threadIndexLoad) return this.threadIndexLoad;
     this.threadIndexLoad = (async () => {
+      const versionBeforeFetch = this.threadIndex.currentVersion;
+      const appServerStatusesBeforeFetch = new Map(this.appServerThreadStatuses);
       const data: Array<Record<string, unknown>> = [];
       let cursor: string | null | undefined;
       do {
@@ -1235,22 +1612,56 @@ export class MobileGateway {
           sortDirection: "desc",
           sourceKinds: THREAD_SOURCE_KINDS,
         })) as ThreadListResult;
-        data.push(...(result.data ?? []));
+        for (const thread of result.data ?? []) {
+          const threadId = String(thread.id);
+          if (this.archivedThreadIds.has(threadId)) continue;
+          if (isLoadedStatus(thread.status) && this.appServerThreadIsActive(threadId)
+            && this.appServerThreadStatuses.get(threadId) === appServerStatusesBeforeFetch.get(threadId)) {
+            this.appServerCurrentTurnIds.delete(threadId);
+            this.rememberAppServerThreadStatus(threadId, thread.status);
+          }
+          data.push(thread);
+        }
         cursor = result.nextCursor;
         if ((result.data?.length ?? 0) === 0) break;
       } while (cursor && data.length < 1_000);
+      const initialIds = new Set(data.map(thread => thread.id));
+      const indexedParents = indexedSideChatParents(process.env.CODEX_SQLITE_HOME?.trim() || this.config.codexHome);
+      for (let offset = 0; offset < indexedParents.length; offset += 8) {
+        await Promise.all(indexedParents.slice(offset, offset + 8).map(async parentId => {
+          if (this.archivedThreadIds.has(parentId)) return;
+          try {
+            await this.discoverSideChats(parentId);
+            if (initialIds.has(parentId) || ![...this.attachedThreads.values()].some(child => child.attachedToThreadId === parentId)) return;
+            const result = asRecord(await this.bridge.request("thread/read", { threadId: parentId, includeTurns: false }));
+            const parent = asRecord(result?.thread);
+            if (parent?.id === parentId && !this.archivedThreadIds.has(parentId)) data.push(parent);
+          } catch (error) {
+            console.warn("[sidechat] directory discovery unavailable", parentId, error);
+          }
+        }));
+      }
+      if (this.usesSharedDirectControl) {
+        await this.refreshTemporaryThreads(initialIds).catch(error => console.warn("[sidechat] temporary directory unavailable", error));
+      }
       const byId = new Map(data.map((thread) => {
-        const summary = toThreadSummary(thread);
+        const summary = this.withPromptTime(this.summarizeThread(thread));
         return [summary.id, summary] as const;
       }));
       for (const desktopThread of this.desktopThreads.values()) {
-        const summary = toThreadSummary(desktopThread);
+        if (this.archivedThreadIds.has(String(desktopThread.id))) continue;
+        const summary = this.withPromptTime(this.summarizeThread({ ...this.attachedThreads.get(String(desktopThread.id)), ...desktopThread }));
+        if (summary.id) byId.set(summary.id, summary);
+      }
+      for (const thread of this.attachedThreads.values()) {
+        if (this.archivedThreadIds.has(String(thread.id))) continue;
+        const summary = this.withPromptTime(this.summarizeThread({ ...thread, ...this.desktopThreads.get(String(thread.id)) }));
         if (summary.id) byId.set(summary.id, summary);
       }
       this.threadIndex.replace([...byId.values()].map((thread) => ({
         ...thread,
         status: this.mergedThreadStatus(thread.id, thread.status),
-      })));
+      })), versionBeforeFetch);
       this.threadIndexLoadedAt = Date.now();
       for (const thread of this.threadIndex.snapshot()) {
         if (isAbsoluteHostPath(thread.cwd)) this.threadCwds.set(thread.id, thread.cwd);
@@ -1301,7 +1712,8 @@ export class MobileGateway {
   }
 
   private upsertThreadSummary(summary: ThreadSummary): void {
-    if (!summary.id) return;
+    summary=this.withPromptTime(summary);
+    if (!summary.id || this.archivedThreadIds.has(summary.id)) return;
     if (isAbsoluteHostPath(summary.cwd)) this.threadCwds.set(summary.id, summary.cwd);
     const change = this.threadIndex.upsert(summary);
     if (!change) return;
@@ -1314,27 +1726,186 @@ export class MobileGateway {
     });
   }
 
+  private rememberSideChat(thread: Record<string, unknown>): void {
+    if (typeof thread.id !== "string" || this.archivedThreadIds.has(thread.id) || !attachedSideChat(thread)) return;
+    this.attachedThreads.set(thread.id, { ...this.attachedThreads.get(thread.id), ...thread });
+    if (this.desktopIpc?.canAdopt && attachedSideChat(thread)?.persistent) this.desktopRequiredThreads.add(thread.id);
+    if (String(thread.threadSource ?? "").startsWith(SIDECHAT_SOURCE_PREFIX)) {
+      const saved = this.sideChatCreationStore?.findChild(thread.id);
+      if (saved?.phase === "ready") this.pendingSideChatSetup.delete(thread.id);
+      else this.pendingSideChatSetup.add(thread.id);
+    }
+  }
+
+  private describeTemporaryThread(thread: Record<string, unknown>, fromStartedEvent = false): Record<string, unknown> {
+    if (!this.usesSharedDirectControl || !desktopTemporaryThread(thread)) return thread;
+    const cached = this.attachedThreads.get(String(thread.id));
+    const parentId = fromStartedEvent && isThreadId(thread.forkedFromId) ? thread.forkedFromId : null;
+    return {
+      ...thread,
+      sideConversation: true,
+      sideConversationParentNavigationPath: parentId && parentId !== thread.id
+        ? `/local/${parentId}`
+        : thread.sideConversationParentNavigationPath ?? cached?.sideConversationParentNavigationPath,
+    };
+  }
+
+  private async refreshTemporaryThreads(regularIds: Set<unknown>): Promise<void> {
+    const previouslyKnown = new Map(this.attachedThreads);
+    const loaded = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page++) {
+      const result = asRecord(await this.bridge.request("thread/loaded/list", { cursor, limit: 100 }));
+      if (!Array.isArray(result?.data)) return;
+      for (const id of result.data) if (isThreadId(id)) loaded.add(id);
+      cursor = typeof result.nextCursor === "string" ? result.nextCursor : null;
+      if (!cursor) break;
+      if (cursors.has(cursor)) return;
+      cursors.add(cursor);
+    }
+    const candidates = [...loaded].filter(id => !regularIds.has(id));
+    for (let offset = 0; offset < candidates.length; offset += 8) {
+      await Promise.all(candidates.slice(offset, offset + 8).map(async id => {
+        // An ephemeral thread can close between listing it and reading it.
+        const payload = await this.bridge.request("thread/read", { threadId: id, includeTurns: false }).catch(() => null);
+        const thread = asRecord(asRecord(payload)?.thread);
+        if (thread?.id === id && desktopTemporaryThread(thread)) this.rememberSideChat(this.describeTemporaryThread(thread));
+      }));
+    }
+    if (cursor) return;
+    for (const [id, thread] of previouslyKnown) {
+      if (desktopTemporaryThread(thread) && !loaded.has(id) && this.attachedThreads.get(id) === thread) this.attachedThreads.delete(id);
+    }
+  }
+
+  private forgetCachedSideChat(threadId: string): void {
+    const cached = this.attachedThreads.get(threadId);
+    const parent = cached && attachedSideChat(cached)?.parentThreadId;
+    if (parent) this.attachmentScanTimes.delete(parent);
+    this.attachedThreads.delete(threadId);
+    this.desktopThreads.delete(threadId);
+    this.archivedThreadIds.add(threadId);
+    this.sideChatHistoryCursors.delete(threadId);
+  }
+
+  private async discoverSideChats(parentId: string): Promise<void> {
+    if (Date.now() - (this.attachmentScanTimes.get(parentId) ?? 0) < 30_000) return;
+    const pending = this.attachmentScans.get(parentId);
+    if (pending) return pending;
+    const promise = (async () => {
+      const scan = await discoverAttachedSideChats(async params => (await this.bridge.request("thread/list", params)) as ThreadListResult, parentId);
+      for (const thread of scan.children) { this.rememberSideChat(thread); this.upsertThreadSummary(this.summarizeThread(thread)); }
+      // An incomplete bounded scan is retried on the next explicit view.
+      if (scan.complete) {
+        const present = new Set(scan.children.map(thread => String(thread.id)));
+        for (const [id, thread] of this.attachedThreads) {
+          const relation = attachedSideChat(thread);
+          if (relation?.persistent && relation.parentThreadId === parentId && !present.has(id)) {
+            this.forgetCachedSideChat(id);
+            const removed = this.threadIndex.remove(id);
+            if (removed) this.broadcast({ type: "threads.delta", baseVersion: removed.version - 1, version: removed.version, upserts: [], removedIds: [id] });
+          }
+        }
+        this.attachmentScanTimes.set(parentId, Date.now());
+      }
+    })().finally(() => this.attachmentScans.delete(parentId));
+    this.attachmentScans.set(parentId, promise);
+    return promise;
+  }
+
+  private loadSideChatCreations(): Promise<SideChatCreationStore> {
+    return this.sideChatCreations ??= SideChatCreationStore.create(join(dirname(this.config.promptQueueFile), "sidechat-creations.json")).then(store => {
+      this.sideChatCreationStore = store;
+      for (const entry of store.all()) if (entry.childId) {
+        this.desktopRequiredThreads.add(entry.childId);
+        this.knownPromptTimes.set(entry.childId, entry.actualPromptAt ?? 0);
+        if (entry.phase !== "ready") this.pendingSideChatSetup.add(entry.childId);
+      }
+      return store;
+    });
+  }
+
+  private async confirmSideChatHandoff(store: SideChatCreationStore, threadId: string, desktop: Record<string, unknown> | null, expected: SideChatResult): Promise<Record<string, unknown>> {
+    const saved = store.findChild(threadId);
+    const sharedConfirmed = saved?.writerMode === "shared-owner" && saved.sharedOwnerConfirmed && this.bridge.sharedOwnerMode && await sharedOwnerHasThread((method, params) => this.bridge.request(method, params), threadId);
+    if (!saved?.exitConfirmed && !sharedConfirmed && !(saved?.ownerReleaseConfirmed && this.desktopIpc?.hasOwner(threadId))) throw new SideChatError("sidechat_writer_release_unknown", "创建 writer 释放或共享 owner 尚未确认；侧聊控制保持暂停。");
+    if (!saved.roleEvidenceConfirmed) throw new SideChatError("sidechat_role_unverified", "侧聊角色与历史边界尚未确认；控制保持暂停。");
+    if (!desktop || !this.desktopIpc?.hasOwner(threadId)) throw new SideChatError("desktop_handoff_pending", "侧聊已持久保存，正在等待 Desktop 接管；以原创建标识重试可找回，不会重复 fork。");
+    if (!verifySideChatHandoff(expected, desktop)) {
+      const safety = expected.safety;
+      // A normal Desktop route can apply its defaults. Restore the inherited
+      // child's exact confirmed settings through the Desktop owner only.
+      await this.desktopIpc!.updateThreadSettings(threadId, {
+        sandboxPolicy: safety.sandbox,
+        approvalPolicy: safety.approvalPolicy,
+        approvalsReviewer: safety.approvalsReviewer,
+        ...(safety.model ? { model: safety.model } : {}),
+        ...(safety.reasoningEffort !== undefined ? { effort: safety.reasoningEffort } : {}),
+      });
+      for (let attempt = 0; attempt < 20; attempt++) {
+        desktop = this.desktopIpc!.getConversation(threadId);
+        if (desktop && verifySideChatHandoff(expected, desktop)) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (!desktop || !verifySideChatHandoff(expected, desktop)) throw new SideChatError("sidechat_permissions_unverified", "侧聊已保存，但 Desktop 接管后的权限或模型与继承配置不一致；控制保持暂停。");
+    }
+    const entry = store.findChild(threadId);
+    if (entry) await store.update(entry.key, { phase: "ready" });
+    this.pendingSideChatSetup.delete(threadId);
+    this.desktopThreads.set(threadId, desktop);
+    return sideChatNextTurnConfiguration(desktop);
+  }
+
+  private projectSideChatThread(thread: Record<string, unknown>): Record<string, unknown> {
+    const creation = this.sideChatCreationStore?.findChild(String(thread.id));
+    if (!creation) return thread;
+    if (!conversationIsActive(thread)) thread = sideChatNextTurnConfiguration(thread);
+    const projected = projectSideChatTurns(canonicalTurns(thread).filter((turn): turn is Record<string, unknown> => Boolean(asRecord(turn))), creation);
+    const { turnHistory: _history, turns: _turns, ...metadata } = thread;
+    return { ...metadata, preview: "", lastPromptAt: 0, turns: projected.turns };
+  }
+
+  private summarizeThread(thread: Record<string, unknown>): ThreadSummary { return toThreadSummary(this.projectSideChatThread(thread), !this.usesSharedDirectControl && this.bridge.sharedOwnerMode === true && this.desktopIpc?.canAdopt === true); }
+
+  private withPromptTime(summary:ThreadSummary):ThreadSummary{
+    const creation = this.sideChatCreationStore?.findChild(summary.id);
+    const lastPromptAt=Math.max(summary.lastPromptAt??0,creation ? creation.actualPromptAt ?? 0 : this.promptTimes.get(summary.id),this.knownPromptTimes.get(summary.id)??0);
+    this.knownPromptTimes.set(summary.id,lastPromptAt);
+    if (creation && lastPromptAt > (creation.actualPromptAt ?? 0)) void this.sideChatCreationStore!.update(creation.key, { actualPromptAt: lastPromptAt }).catch(error => console.warn("[sidechat] prompt timestamp persistence pending", error));
+    return {...summary,lastPromptAt};
+  }
+
   private updateThreadIndexFromNotification(method: string, params: Record<string, unknown> | null): void {
     if (!params) return;
     const nestedThread = asRecord(params.thread);
     if (method === "thread/started" && nestedThread) {
-      const summary = toThreadSummary(nestedThread);
+      const thread = this.describeTemporaryThread(nestedThread, true);
+      this.rememberSideChat(thread);
+      const summary = this.summarizeThread(thread);
       this.upsertThreadSummary({ ...summary, status: this.mergedThreadStatus(summary.id, summary.status) });
       return;
     }
     const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
     if (!threadId) return;
+    if (method === "thread/unarchived") { this.archivedThreadIds.delete(threadId); this.threadIndexLoadedAt = 0; return; }
     if (method === "thread/deleted" || method === "thread/archived") {
+      this.forgetCachedSideChat(threadId);
       const change = this.threadIndex.remove(threadId);
       if (change) this.broadcast({ type: "threads.delta", baseVersion: change.version - 1, version: change.version, upserts: [], removedIds: [threadId] });
       return;
     }
     const updatedAt = Math.floor(Date.now() / 1_000);
     const patch: Partial<ThreadSummary> = { updatedAt };
-    if (method === "thread/status/changed") patch.status = this.mergedThreadStatus(threadId, params.status);
+    const item=asRecord(params.item);
+    if((method==='item/started'||method==='item/completed')&&item?.type==='userMessage'){
+      patch.lastPromptAt=latestPromptAt({turns:[{startedAt:Date.now(),items:[item]}]});
+    }
+    else if (method === "thread/status/changed") patch.status = this.mergedThreadStatus(threadId, params.status);
     else if (method === "turn/started") patch.status = { type: "active", activeFlags: [] };
     else if (method === "turn/completed") patch.status = this.mergedThreadStatus(threadId, { type: "idle" });
     else return;
+    if(patch.lastPromptAt)this.knownPromptTimes.set(threadId,Math.max(patch.lastPromptAt,this.knownPromptTimes.get(threadId)??0));
     const change = this.threadIndex.patch(threadId, patch);
     if (change) this.broadcast({ type: "threads.delta", baseVersion: change.version - 1, version: change.version, upserts: change.upserts, removedIds: [] });
   }
@@ -1344,10 +1915,9 @@ export class MobileGateway {
     threadId: string,
     requestId?: string,
     requestedLimit?: number,
-    knownTurnIds?: string[],
   ): Promise<void> {
     const limit = boundedHistoryLimit(requestedLimit);
-    const desktopThread = this.desktopIpc?.ready
+    let desktopThread = !this.usesSharedDirectControl && this.desktopIpc?.ready
       ? await this.desktopIpc.openConversation(threadId, "local", 2_500, false)
       : null;
     let metadataPayload: unknown;
@@ -1355,16 +1925,47 @@ export class MobileGateway {
       this.desktopThreads.set(threadId, desktopThread);
       metadataPayload = { thread: projectDesktopLiveThread(desktopThread) };
     } else {
-      metadataPayload = await this.bridge.request("thread/resume", { threadId, excludeTurns: true });
+      const read = await this.bridge.request("thread/read", { threadId, includeTurns: false });
+      const stored = this.describeTemporaryThread(threadMetadataFromPayload(read, threadId));
+      this.rememberSideChat(stored);
+      if (stored.threadSource === DESKTOP_THREAD_SOURCE || String(stored.threadSource ?? "").startsWith(SIDECHAT_SOURCE_PREFIX)) this.desktopRequiredThreads.add(threadId);
+      if (stored.threadSource === DESKTOP_THREAD_SOURCE && stored.name === DESKTOP_DRAFT_NAME) this.desktopDraftThreads.add(threadId);
+      if (this.usesSharedDirectControl) {
+        metadataPayload = { ...asRecord(read), thread: stored };
+      } else if (this.desktopRequiredThreads.has(threadId)) {
+        const creation = this.sideChatCreationStore?.findChild(threadId);
+        const bridgeSideChat = String(stored.threadSource ?? "").startsWith(SIDECHAT_SOURCE_PREFIX);
+        if ((creation && (creation.phase === "configured" || creation.phase === "ready") && creation.roleEvidenceConfirmed && (creation.exitConfirmed || (creation.writerMode === "shared-owner" && creation.sharedOwnerConfirmed && this.bridge.sharedOwnerMode) || (creation.ownerReleaseConfirmed && this.desktopIpc?.hasOwner(threadId)))) || (!creation && !bridgeSideChat))
+          desktopThread = await this.adoptDesktopThread(threadId);
+        metadataPayload = desktopThread ? { thread: desktopThread } : read;
+      } else if (this.pendingSideChatSetup.has(threadId) || this.desktopControlUncertain(threadId)) {
+        // A saved snapshot does not acquire the thread writer. Keep the history
+        // readable while the Desktop control channel is unavailable.
+        metadataPayload = read;
+      } else {
+        this.assertControlState(threadId);
+        metadataPayload = await this.bridge.request("thread/resume", { threadId, excludeTurns: true });
+        this.appServerInputs.acquire(threadId, threadMetadataFromPayload(metadataPayload, threadId));
+      }
     }
     this.rememberThreadCwd(threadId, metadataPayload);
-    const page = await this.readTurnsPage(threadId, null, limit, knownTurnIds);
-    const metadata = threadMetadataFromPayload(metadataPayload, threadId);
-    const liveTurns = desktopThread ? canonicalTurns(projectDesktopLiveThread(desktopThread)) : [];
+    const page = await this.readTurnsPage(threadId, null, limit);
+    let metadata = threadMetadataFromPayload(metadataPayload, threadId);
+    this.rememberSideChat(metadata);
+    const creationStore = await this.loadSideChatCreations();
+    const creation = creationStore.findChild(threadId);
+    if (creation && creation.phase === "configured" && creation.safety && desktopThread) {
+      const confirmed = await this.confirmSideChatHandoff(creationStore, threadId, desktopThread, { thread: metadata, safety: creation.safety }).catch(error => { console.warn("[sidechat] handoff verification pending", threadId, error); return null; });
+      if (confirmed) { desktopThread = confirmed; metadata = threadMetadataFromPayload({ thread: confirmed }, threadId); }
+    }
+    const liveTurns = desktopThread ? canonicalTurns(projectDesktopLiveThread(this.projectSideChatThread(desktopThread))) : [];
     const turns = mergeTurns(page.turns, liveTurns);
-    const thread = { ...metadata, turns };
+    const thread = this.projectSideChatThread({ ...metadata, turns });
+    const helper = this.appServerInputs.snapshot(threadId);
+    if (!desktopThread && helper) this.appServerInputs.restore(threadId, helper, turns);
+    Object.assign(thread,{lastPromptAt:this.withPromptTime(this.summarizeThread(thread)).lastPromptAt});
     await this.trustDesktopAttachments(thread);
-    const summary = toThreadSummary(thread);
+    const summary = this.summarizeThread(thread);
     this.upsertThreadSummary({ ...summary, status: this.mergedThreadStatus(threadId, summary.status) });
     this.send(socket, {
       type: "thread",
@@ -1372,9 +1973,13 @@ export class MobileGateway {
       thread: { thread },
       history: page.history,
     });
+    this.sendModelSettings(socket, threadId);
     if (desktopThread) this.syncDesktopApprovals(threadId, desktopThread);
     this.sendUserInputs(socket, threadId);
     this.scheduleQueueDrain(threadId);
+    if (!attachedSideChat(metadata) && !metadata.parentThreadId) {
+      await this.discoverSideChats(threadId).catch(error => console.warn("[sidechat] attachment discovery pending", threadId, error));
+    }
   }
 
   private async sendThreadHistoryPage(
@@ -1383,9 +1988,8 @@ export class MobileGateway {
     requestId?: string,
     cursor?: string | null,
     requestedLimit?: number,
-    knownTurnIds?: string[],
   ): Promise<void> {
-    const page = await this.readTurnsPage(threadId, cursor ?? null, boundedHistoryLimit(requestedLimit), knownTurnIds);
+    const page = await this.readTurnsPage(threadId, cursor ?? null, boundedHistoryLimit(requestedLimit));
     this.send(socket, {
       type: "thread.history",
       requestId,
@@ -1399,8 +2003,9 @@ export class MobileGateway {
     threadId: string,
     cursor: string | null,
     limit: number,
-    knownTurnIds?: string[],
   ): Promise<{ turns: Array<Record<string, unknown>>; history: { nextCursor: string | null; backwardsCursor: string | null; hasMore: boolean; legacyFullHistory?: boolean } }> {
+    const creation = this.sideChatCreationStore?.findChild(threadId);
+    if (creation && cursor && !this.sideChatHistoryCursors.get(threadId)?.has(cursor)) return { turns: [], history: { nextCursor: null, backwardsCursor: null, hasMore: false } };
     try {
       const result = (await this.bridge.request("thread/turns/list", {
         threadId,
@@ -1409,26 +2014,33 @@ export class MobileGateway {
         sortDirection: "desc",
         itemsView: "full",
       })) as ThreadTurnsListResult;
-      const known = new Set((knownTurnIds ?? []).slice(0, 500));
-      const turns = [...(result.data ?? [])]
-        .filter((turn) => !known.has(String(turn.id ?? "")) || turnInProgress(turn))
-        .reverse();
+      // A phone can know a turn ID after receiving just its prompt. Return the
+      // whole page so the client can reconcile individual messages on reconnect.
+      const projection = creation ? projectSideChatTurns([...(result.data ?? [])].reverse(), creation) : { turns: [...(result.data ?? [])].reverse(), hitBoundary: false };
+      const nextCursor = projection.hitBoundary ? null : result.nextCursor ?? null;
+      if (creation && nextCursor) {
+        const cursors = this.sideChatHistoryCursors.get(threadId) ?? new Set<string>();
+        cursors.add(nextCursor); this.sideChatHistoryCursors.set(threadId, cursors);
+      }
       return {
-        turns,
+        turns: projection.turns,
         history: {
-          nextCursor: result.nextCursor ?? null,
+          nextCursor,
           backwardsCursor: result.backwardsCursor ?? null,
-          hasMore: Boolean(result.nextCursor),
+          hasMore: Boolean(nextCursor),
         },
       };
     } catch (error) {
+      if (this.usesSharedDirectControl && !cursor && desktopTemporaryThread(this.attachedThreads.get(threadId) ?? {})
+        && /ephemeral threads do not support thread\/turns\/list/i.test(String(error))) {
+        return { turns: [], history: { nextCursor: null, backwardsCursor: null, hasMore: false } };
+      }
       if (!isMethodUnavailable(error)) throw error;
       const result = await this.bridge.request("thread/read", { threadId, includeTurns: true });
       const metadata = threadMetadataFromPayload(result, threadId);
       const allTurns = Array.isArray(metadata.turns) ? metadata.turns.filter((turn): turn is Record<string, unknown> => Boolean(asRecord(turn))) : [];
-      const known = new Set((knownTurnIds ?? []).slice(0, 500));
       return {
-        turns: allTurns.filter((turn) => !known.has(String(turn.id ?? "")) || turnInProgress(turn)),
+        turns: creation ? projectSideChatTurns(allTurns, creation).turns : allTurns,
         history: { nextCursor: null, backwardsCursor: null, hasMore: false, legacyFullHistory: true },
       };
     }
@@ -1476,16 +2088,18 @@ export class MobileGateway {
   }
 
   private pendingUserInputs(threadId: string): UserInputRequest[] {
+    if (this.pendingSideChatSetup.has(threadId)) return [];
     let requests: UserInputRequest[] = [];
     if (this.desktopIpc?.ready && this.desktopIpc.hasOwner(threadId)) {
       const thread = this.desktopIpc.getConversation(threadId);
       if (!thread) return [];
-      requests = asyncUserInputs(threadId, thread);
+      requests = this.pendingSideChatSetup.has(threadId) ? [] : asyncUserInputs(threadId, this.projectSideChatThread(thread));
       for (const value of Array.isArray(thread.requests) ? thread.requests : []) {
         const native = this.desktopNativeInput(threadId, value);
         if (native) requests.push(native.input);
       }
     } else if (!this.desktopIpc?.isControlStateUncertain?.(threadId) && this.bridge.ready) {
+      requests = this.appServerInputs.pending(threadId);
       for (const pending of this.nativeInputs.values()) {
         if (pending.params?.threadId !== threadId) continue;
         const input = nativeUserInput(threadId, pending, "appServer");
@@ -1493,6 +2107,26 @@ export class MobileGateway {
       }
     }
     return requests.filter(input => !this.submittedInputs.has(this.submittedInputKey(input)));
+  }
+
+  private async adoptDesktopThread(threadId: string): Promise<Record<string, unknown> | null> {
+    if (!this.desktopIpc?.ready || !this.desktopIpc.canAdopt) return null;
+    try {
+      const thread = await this.desktopIpc.adoptConversation(threadId);
+      if (!thread || !this.desktopIpc.hasOwner(threadId)) return null;
+      this.desktopThreads.set(threadId, thread);
+      return thread;
+    } catch (error) {
+      console.warn("[desktop-ipc] thread handoff pending", threadId, error);
+      return null;
+    }
+  }
+
+  private async refreshAppServerUserInputs(threadId: string): Promise<void> {
+    const before = this.appServerInputs.snapshot(threadId);
+    if (!before || !this.bridge.ready || this.desktopIpc?.hasOwner(threadId) || this.desktopIpc?.isControlStateUncertain?.(threadId)) return;
+    const page = await this.readTurnsPage(threadId, null, 1);
+    this.appServerInputs.restore(threadId, before, page.turns);
   }
 
   private sendUserInputs(socket: WebSocket, threadId: string, requestId?: string): void {
@@ -1536,6 +2170,7 @@ export class MobileGateway {
   }
 
   private async answerUserInput(socket: WebSocket, message: Extract<ClientMessage, { type: "user-input.answer" }>): Promise<void> {
+    this.assertControlState(message.threadId);
     const threadId = requiredString(message.threadId, "threadId");
     const inputId = requiredString(message.inputId, "inputId");
     const clientUserMessageId = requiredString(message.clientUserMessageId, "clientUserMessageId");
@@ -1546,12 +2181,15 @@ export class MobileGateway {
     catch (error) { throw new GatewayRequestError("invalid_user_input", error instanceof Error ? error.message : "Invalid answers."); }
     const desktopOwned = this.desktopIpc?.ready === true && this.desktopIpc.hasOwner(threadId);
     const owner = desktopOwned ? this.desktopIpc!.controlIdentity(threadId) : null;
+    const helperOwner = this.appServerInputs.identity(threadId);
     const native = this.nativeInputs.get(this.inputKey(threadId, inputId));
     const assertPending = () => {
+      this.assertControlState(threadId);
       if (desktopOwned) {
         if (!owner || this.desktopIpc?.controlIdentity(threadId) !== owner)
           throw new GatewayRequestError("submission_state_unknown", "Desktop owner 已变化，已停止投递；请刷新会话确认。");
-      } else if (!this.bridge.ready || this.desktopIpc?.hasOwner(threadId) || this.desktopIpc?.isControlStateUncertain?.(threadId) || this.nativeInputs.get(this.inputKey(threadId, inputId)) !== native) {
+      } else if (!this.bridge.ready || this.desktopIpc?.hasOwner(threadId) || this.desktopIpc?.isControlStateUncertain?.(threadId) ||
+        (input.kind === "tool" ? this.nativeInputs.get(this.inputKey(threadId, inputId)) !== native : helperOwner == null || this.appServerInputs.identity(threadId) !== helperOwner)) {
         throw new GatewayRequestError("submission_state_unknown", "原始问答请求的归属已变化，已停止投递。");
       }
       const current = this.pendingUserInputs(threadId).find(candidate => candidate.id === inputId);
@@ -1581,14 +2219,23 @@ export class MobileGateway {
               this.nativeInputs.delete(this.inputKey(threadId, inputId));
             }
           } else {
-            if (!desktopOwned) throw new GatewayRequestError("submission_state_unknown", "异步问题的 Desktop owner 尚未恢复。");
             const params = { threadId, input: [{ type: "text", text: questionReplyText(input.questions, answers) }], clientUserMessageId };
             deliveryAttempted = true;
-            try { await this.desktopIpc!.steerTurn(threadId, params); }
-            catch (error) {
-              if (!isExplicitInactiveSteerError(error)) throw error;
-              assertPending();
-              await this.desktopIpc!.startTurn(threadId, params);
+            if (desktopOwned) {
+              try { await this.desktopIpc!.steerTurn(threadId, params); }
+              catch (error) {
+                if (!isExplicitInactiveSteerError(error)) throw error;
+                assertPending();
+                await this.desktopIpc!.startTurn(threadId, params);
+              }
+            } else {
+              try { await this.bridge.request("turn/steer", { ...params, expectedTurnId: input.turnId }); }
+              catch (error) {
+                if (!isExplicitInactiveSteerError(error)) throw error;
+                assertPending();
+                const result = await this.bridge.request("turn/start", params);
+                this.rememberAppServerStartedTurn(threadId, result);
+              }
             }
           }
         } catch (error) {
@@ -1763,7 +2410,7 @@ export class MobileGateway {
     );
     const isAuthoritativeSnapshot = message.type === "user-input.snapshot" || (
       message.type === "event" &&
-      message.method === "desktop/threadSnapshot");
+      ["desktop/threadSnapshot", "codexremote/modelSettings"].includes(message.method));
     // Pending forms describe current authority and must never become stale replay events.
     if (isAuthoritativeSnapshot) {
       if (sockets.length === 0) return;
@@ -1866,7 +2513,7 @@ function threadMetadataFromPayload(payload: unknown, threadId: string): Record<s
   const latestThreadSettings = {
     ...(asRecord(nested.latestThreadSettings) ?? {}),
     ...(typeof outer.model === "string" ? { model: outer.model } : {}),
-    ...(typeof outer.reasoningEffort === "string" ? { effort: outer.reasoningEffort } : {}),
+    ...(outer.reasoningEffort === null || typeof outer.reasoningEffort === "string" ? { effort: outer.reasoningEffort } : {}),
     ...(outer.sandbox != null ? { sandboxPolicy: outer.sandbox } : {}),
     ...(outer.approvalPolicy != null ? { approvalPolicy: outer.approvalPolicy } : {}),
     ...(outer.approvalsReviewer != null ? { approvalsReviewer: outer.approvalsReviewer } : {}),
@@ -2006,10 +2653,11 @@ function requiredAbsolutePath(value: unknown, name: string): string {
   return text;
 }
 
-function toThreadSummary(thread: Record<string, unknown>): ThreadSummary {
+function toThreadSummary(thread: Record<string, unknown>, sharedOwner = false): ThreadSummary {
   const source = asRecord(thread.source);
   const subAgent = asRecord(source?.subAgent ?? source?.sub_agent);
   const threadSpawn = asRecord(subAgent?.thread_spawn ?? subAgent?.threadSpawn);
+  const sideChat = attachedSideChat(thread);
   return {
     id: String(thread.id ?? ""),
     name:
@@ -2028,6 +2676,7 @@ function toThreadSummary(thread: Record<string, unknown>): ThreadSummary {
     modelProvider:
       typeof thread.modelProvider === "string" ? thread.modelProvider : "",
     updatedAt: typeof thread.updatedAt === "number" ? thread.updatedAt : 0,
+    lastPromptAt: latestPromptAt(thread),
     status: thread.status ?? thread.threadRuntimeStatus ?? null,
     parentThreadId:
       typeof thread.parentThreadId === "string"
@@ -2054,6 +2703,9 @@ function toThreadSummary(thread: Record<string, unknown>): ThreadSummary {
             ? threadSpawn.agentRole
             : null,
     source: thread.source ?? null,
+    sideChat,
+    ...(thread.historyMode === "legacy" || thread.historyMode === "paginated" ? { historyMode: thread.historyMode } : {}),
+    canCreateSideChat: sharedOwner && thread.historyMode === "paginated" && thread.ephemeral !== true && !sideChat && !thread.parentThreadId && !threadSpawn,
   };
 }
 

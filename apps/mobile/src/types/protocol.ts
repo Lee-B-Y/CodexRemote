@@ -25,6 +25,10 @@ export interface ThreadSummary {
   cwd: string;
   modelProvider: string;
   updatedAt: number;
+  lastPromptAt?: number;
+  sideChat?: { parentThreadId: string | null; persistent: boolean } | null;
+  historyMode?: "legacy" | "paginated";
+  canCreateSideChat?: boolean;
   status: unknown;
   parentThreadId: string | null;
   agentNickname: string | null;
@@ -125,6 +129,7 @@ export type ClientMessage =
   | { type: "thread.close"; requestId?: string; threadId: string }
   | { type: "thread.history"; requestId?: string; threadId: string; cursor?: string | null; limit?: number; knownTurnIds?: string[] }
   | { type: "thread.start"; requestId?: string; cwd: string; model?: string; modelProvider?: string }
+  | { type: "thread.sidechat.start"; requestId?: string; parentThreadId: string; clientRequestId: string }
   | { type: "thread.compact"; requestId?: string; threadId: string }
   | { type: "thread.settings"; requestId?: string; threadId: string; model?: string; effort?: string; summary?: "auto" | "concise" | "detailed" | "none"; permissionMode?: PermissionMode; collaborationMode?: unknown }
   | { type: "prompt.queue.list"; requestId?: string; threadId?: string }
@@ -166,7 +171,7 @@ export type ServerMessagePayload =
   | { type: "thread"; requestId?: string; thread: unknown; history?: ThreadHistoryPageInfo }
   | { type: "thread.history"; requestId?: string; threadId: string; turns: unknown[]; history: ThreadHistoryPageInfo }
   | { type: "thread.compaction.accepted"; requestId?: string; threadId: string }
-  | { type: "thread.settings.updated"; requestId?: string; threadId: string }
+  | { type: "thread.settings.updated"; requestId?: string; threadId: string; modelSettings?: ThreadModelSettings }
   | { type: "prompt.queue"; requestId?: string; items: PromptQueueItem[] }
   | { type: "prompt.queued"; requestId?: string; threadId: string; item: PromptQueueItem }
   | { type: "prompt.queue.updated"; threadId: string; items: PromptQueueItem[] }
@@ -206,10 +211,14 @@ export interface CompactionStatus {
 export type MessageRole = 'user' | 'assistant' | 'system' | 'tool';
 
 export interface RemoteThread {
+  sideChat?: { parentThreadId: string | null; persistent: boolean } | null;
+  historyMode?: "legacy" | "paginated";
+  canCreateSideChat?: boolean;
   id: string;
   title: string;
   preview: string;
   updatedAt: number;
+  lastPromptAt?: number;
   state: ThreadState;
   unread: number;
   cwd: string;
@@ -237,6 +246,7 @@ export interface RemoteMessage {
   id: string;
   threadId: string;
   turnId?: string;
+  turnStartedAt?: number;
   role: MessageRole;
   content: string;
   questionReplies?: QuestionReply[];
@@ -275,4 +285,11 @@ export function isServerMessage(value: unknown): value is ServerMessage {
 export function createRequestId(prefix = 'req'): string {
   const random = Math.random().toString(36).slice(2, 9);
   return `${prefix}_${Date.now().toString(36)}_${random}`;
+}
+export interface ThreadModelSettings {
+  threadId: string;
+  model: string | null;
+  effort: string | null;
+  editable: boolean;
+  revision: number;
 }

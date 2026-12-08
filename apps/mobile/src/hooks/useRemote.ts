@@ -5,10 +5,15 @@ import { RemoteSocket } from '../lib/RemoteSocket';
 import { isAbsoluteHostPath } from '../lib/hostPaths';
 import {parseQuestionReply} from '../lib/userInput';
 import {isGuardianThread} from '../lib/threadVisibility';
+import {comparePromptTime} from '../lib/threadOrder';
+import {orderThreadMessages, upsertThreadMessage} from '../lib/messageOrder';
+import {PromptDeliveryTracker,dispatchAcknowledgedPrompt,draftSendTarget,type DeliveryOutcome} from '../lib/promptDelivery';
+import type {DraftSendContext} from '../lib/draftStore';
+import {SideChatCreationIdentity} from '../lib/sideChatCreationIdentity';
 import { cancelApprovalNotification, cancelThreadAttentionNotification, notifyApprovalRequested, notifyCompactionFailed, notifyThreadAttention, notifyTurnFinished } from '../lib/notifications';
 import { downloadHostFile, saveHostFile, uploadRemoteFile } from '../lib/fileTransfer';
 import { NotificationGenerationGuard, NotificationOperationQueue, settleGuardedNotification } from '../lib/notificationGuard';
-import { cacheScope, clearRemoteCache, loadRemoteCache, messagesForThread, saveRemoteCache, type CachedHistoryState, type RemoteCacheSnapshot } from '../lib/remoteCache';
+import { cacheScope, clearRemoteCache, expireRemoteCache, loadRemoteCache, messagesForThread, pruneStoredRemoteCaches, saveRemoteCache, type CachedHistoryState, type RemoteCacheSnapshot } from '../lib/remoteCache';
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -26,6 +31,7 @@ import type {
   ThreadState,
   PermissionMode,
   ThreadSummary,
+  ThreadModelSettings,
   WireApprovalRequest,
   DesktopProject,
   UserInputRequest,
@@ -107,7 +113,7 @@ function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
 }
 
 function sortThreads(threads: RemoteThread[]): RemoteThread[] {
-  return [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...threads].sort(comparePromptTime);
 }
 
 export function stateFromStatus(value: unknown): ThreadState {
@@ -143,6 +149,22 @@ function subagentMetadataFromSource(sourceValue: unknown): { parentThreadId?: st
   return {};
 }
 
+function sideChatMetadata(value:UnknownRecord):Pick<RemoteThread,'sideChat'|'historyMode'|'canCreateSideChat'> {
+  const metadata:Pick<RemoteThread,'sideChat'|'historyMode'|'canCreateSideChat'>={};
+  const explicit=record(value.sideChat);
+  if(explicit)metadata.sideChat={parentThreadId:stringValue(explicit.parentThreadId)??null,persistent:explicit.persistent===true};
+  else if(value.sideChat===null)metadata.sideChat=null;
+  else if(stringValue(value.attachedToThreadId))metadata.sideChat={parentThreadId:String(value.attachedToThreadId),persistent:true};
+  else if(value.sideConversation===true){
+    const path=stringValue(value.sideConversationParentNavigationPath);
+    const parent=path?.match(/^\/(?:local|threads)\/([^/?#]+)(?:[?#].*)?$/)?.[1]??null;
+    metadata.sideChat={parentThreadId:parent,persistent:false};
+  }
+  if(value.historyMode==='legacy'||value.historyMode==='paginated')metadata.historyMode=value.historyMode;
+  if(typeof value.canCreateSideChat==='boolean')metadata.canCreateSideChat=value.canCreateSideChat;
+  return metadata;
+}
+
 function normalizeSummary(thread: ThreadSummary): RemoteThread {
   const sourceMetadata = subagentMetadataFromSource(thread.source);
   return {
@@ -152,12 +174,14 @@ function normalizeSummary(thread: ThreadSummary): RemoteThread {
     cwd: thread.cwd,
     modelProvider: thread.modelProvider,
     updatedAt: timestamp(thread.updatedAt),
+    lastPromptAt: thread.lastPromptAt ?? 0,
     state: stateFromStatus(thread.status),
     unread: 0,
     parentThreadId: thread.parentThreadId ?? sourceMetadata.parentThreadId ?? null,
     agentNickname: thread.agentNickname ?? sourceMetadata.agentNickname ?? null,
     agentRole: thread.agentRole ?? sourceMetadata.agentRole ?? null,
     source: thread.source,
+    ...sideChatMetadata(thread as unknown as UnknownRecord),
   };
 }
 
@@ -174,6 +198,7 @@ export function mergeThreadSummaries(current: RemoteThread[], incoming: ThreadSu
     return {
       ...previous,
       ...summary,
+      lastPromptAt: Math.max(summary.lastPromptAt??0,previous?.lastPromptAt??0),
       state: keepObservedState ? previous.state : summary.state,
       parentThreadId: summary.parentThreadId ?? previous?.parentThreadId ?? null,
       agentNickname: summary.agentNickname ?? previous?.agentNickname ?? null,
@@ -332,11 +357,11 @@ export function canonicalProjectedItems(items: unknown[]): unknown[] {
   });
 }
 
-export function itemToMessage(itemValue: unknown, threadId: string, turnId: string, index: number, fallbackCreatedAt = Date.now(), turnInProgress = false): RemoteMessage | null {
+export function itemToMessage(itemValue: unknown, threadId: string, turnId: string | undefined, index: number, fallbackCreatedAt = Date.now(), turnInProgress = false): RemoteMessage | null {
   const item = record(itemValue);
   if (!item) return null;
   const type = String(item.type ?? 'item');
-  const id = stringValue(item.id, item.itemId) ?? `${turnId}_${index}`;
+  const id = stringValue(item.id, item.itemId) ?? `${turnId ?? 'turn'}_${index}`;
   const normalizedType = type.toLowerCase();
   const restoreMessage = record(item.restoreMessage);
   const attachments = normalizedType.includes('user') ? attachmentsFromCanonicalUserItem(item) : [];
@@ -685,7 +710,7 @@ export function applyPendingMessageDeltas(
         });
       }
     }
-    next[threadId] = items;
+    next[threadId] = orderThreadMessages(items);
   }
   return next;
 }
@@ -740,20 +765,21 @@ export function reconcileMessages(
     || messageCorrelationIds(message).some((id) => incomingCorrelations.has(id));
   const overlapIndexes = ownedCurrent.flatMap((message, index) => overlaps(message) ? [index] : []);
   const withoutReplacedCanonical = ownedCurrent.filter((message) => !overlaps(message));
-  const preserved = withoutOptimisticMatches(withoutReplacedCanonical, authoritative);
+  const preserved = withoutProjectedMessageAliases(withoutOptimisticMatches(withoutReplacedCanonical, authoritative), authoritative);
 
   // The wire arrays are the canonical order. Timestamps are turn-level fallbacks and
   // may be identical for every item, so sorting ties by item id can invert user/assistant
   // chronology. Older history pages prepend. A live snapshot replaces its overlapping
   // window in place, keeping previously loaded older history before it and local/newer
   // state after it.
-  if (placement === 'prepend') return dedupeMessages([...authoritative, ...preserved]);
-  if (overlapIndexes.length === 0) return dedupeMessages([...preserved, ...authoritative]);
+  const order = (messages: RemoteMessage[]) => orderThreadMessages(dedupeMessages(messages), authoritative);
+  if (placement === 'prepend') return order([...authoritative, ...preserved]);
+  if (overlapIndexes.length === 0) return order([...preserved, ...authoritative]);
   const firstOverlap = Math.min(...overlapIndexes);
   const beforeIds = new Set(ownedCurrent.slice(0, firstOverlap).map((message) => message.id));
   const before = preserved.filter((message) => beforeIds.has(message.id));
   const after = preserved.filter((message) => !beforeIds.has(message.id));
-  return dedupeMessages([...before, ...authoritative, ...after]);
+  return order([...before, ...authoritative, ...after]);
 }
 
 
@@ -847,7 +873,7 @@ export function reconcileThreadSnapshot(
     if (emitted.has(turnId)) continue;
     result.push(...(mergedByTurn.get(turnId) ?? []));
   }
-  return dedupeMessages(result);
+  return orderThreadMessages(dedupeMessages(result), authoritative);
 }
 
 
@@ -889,9 +915,10 @@ export function normalizeThreadPayload(payload: unknown): {
       return !itemOwner || itemOwner === id;
     });
     const items = canonicalProjectedItems(ownedItems);
+    const turnStartedAt = parsedTimestamp(turn.startedAt ?? turn.turnStartedAtMs ?? turn.startedAtMs) ?? undefined;
     items.forEach((item, itemIndex) => {
-      const message = itemToMessage(item, id, turnId, itemIndex, timestamp(turn.startedAt ?? turn.turnStartedAtMs ?? turn.startedAtMs, 0), isActiveTurnStatus(turnStatus));
-      if (message) messages.push(message);
+      const message = itemToMessage(item, id, turnId, itemIndex, turnStartedAt ?? 0, isActiveTurnStatus(turnStatus));
+      if (message) messages.push({ ...message, turnStartedAt });
     });
   });
 
@@ -903,8 +930,13 @@ export function normalizeThreadPayload(payload: unknown): {
       cwd: stringValue(threadData.cwd) ?? '',
       modelProvider: stringValue(threadData.modelProvider) ?? '',
       updatedAt: timestamp(threadData.updatedAt ?? threadData.updated_at),
+      lastPromptAt: typeof threadData.lastPromptAt==='number' ? threadData.lastPromptAt : Math.max(0,...messages.filter(message=>{
+        const item=record(message.detail);
+        return item?.type==='userMessage'||(item?.type==='steeringUserMessage'&&(item.status==='accepted'||item.steerAcknowledged===true));
+      }).map(message=>message.createdAt)),
       state: currentTurnId ? 'running' : stateFromStatus(threadData.threadRuntimeStatus ?? threadData.status),
       unread: 0,
+      ...sideChatMetadata(threadData),
       parentThreadId: stringValue(threadData.parentThreadId) ?? subagentMetadataFromSource(threadData.source).parentThreadId ?? null,
       agentNickname: stringValue(threadData.agentNickname) ?? subagentMetadataFromSource(threadData.source).agentNickname ?? null,
       agentRole: stringValue(threadData.agentRole) ?? subagentMetadataFromSource(threadData.source).agentRole ?? null,
@@ -1053,8 +1085,13 @@ export function compactionStatusFromThreadPayload(payload: unknown, now = Date.n
   return null;
 }
 
-export function useRemote(config: RemoteConfig | null) {
+export function useRemote(config: RemoteConfig | null,conversationVisible=true,restoreSelectedThread=true,draftScope?:string) {
   const socketRef = useRef<RemoteSocket | null>(null);
+  const deliveryTrackerRef=useRef(new PromptDeliveryTracker());
+  const deliveryEpochRef=useRef(0);
+  const sideChatCreatingRef=useRef(false);
+  const [sideChatCreating,setSideChatCreating]=useState(false);
+  const pendingSideChatsRef=useRef(new Map<string,{scope:string;parentId:string;clientRequestId:string}>());
   const selectedThreadRef = useRef<string | null>(null);
   const turnIdsRef = useRef<Record<string, string>>({});
   const approvalsRef = useRef<ApprovalRequest[]>([]);
@@ -1081,8 +1118,23 @@ export function useRemote(config: RemoteConfig | null) {
   const answeredInputIdsRef=useRef(new Set<string>());
   const inputSubmissionIdsRef=useRef(new Map<string,{id:string;payload:string}>());
   const pendingInputAnswersRef=useRef(new Map<string,{resolve:(value:boolean)=>void;timer:number;threadId:string;inputId:string}>());
-  const [selectedModel, setSelectedModelState] = useState('');
-  const [selectedEffort, setSelectedEffortState] = useState('');
+  const [modelSettingsByThread, setModelSettingsByThread] = useState<Record<string, ThreadModelSettings>>({});
+  const modelSettingsRef = useRef<Record<string, ThreadModelSettings>>({});
+  const pendingModelSettingsRef = useRef(new Map<string, Promise<DeliveryOutcome>>());
+  const [pendingModelSettings, setPendingModelSettings] = useState<Set<string>>(() => new Set());
+  const resetModelSettings = useCallback(() => {
+    modelSettingsRef.current = {};
+    pendingModelSettingsRef.current.clear();
+    setModelSettingsByThread({});
+    setPendingModelSettings(new Set());
+  }, []);
+  const applyModelSettings = useCallback((settings: ThreadModelSettings) => {
+    const current = modelSettingsRef.current[settings.threadId];
+    if (current && current.revision >= settings.revision) return;
+    const next = { ...modelSettingsRef.current, [settings.threadId]: settings };
+    modelSettingsRef.current = next;
+    setModelSettingsByThread(next);
+  }, []);
   const [selectedPermissionMode, setSelectedPermissionModeState] = useState<PermissionMode>('auto');
   const selectedPermissionModeRef = useRef<PermissionMode>('auto');
   const [permissionModeStatus, setPermissionModeStatus] = useState('');
@@ -1154,10 +1206,21 @@ export function useRemote(config: RemoteConfig | null) {
   const threadIndexVersionRef = useRef(0);
   const serverIdRef = useRef<string | undefined>(undefined);
   const cacheScopeRef = useRef<string | null>(null);
+  const notificationOwnerRef=useRef({active:false,deviceScope:''});
+  const notificationContext=useCallback(()=>{
+    const owner=notificationOwnerRef.current;
+    return {deviceScope:owner.deviceScope,isCurrent:()=>owner.active&&notificationOwnerRef.current===owner};
+  },[]);
   const cacheHydratedRef = useRef(false);
   const cacheSaveTimerRef = useRef<number | null>(null);
   const cacheWriteRef = useRef<Promise<void>>(Promise.resolve());
   const cacheEpochRef = useRef(0);
+  const [lastViewedAtByThread,setLastViewedAtByThread]=useState<Record<string,number>>({});
+  const lastViewedAtRef=useRef<Record<string,number>>({});
+  const appActiveRef=useRef(true);
+  const conversationVisibleRef=useRef(conversationVisible);
+  conversationVisibleRef.current=conversationVisible;
+  const cacheMaintenanceRef=useRef<()=>void>(()=>{});
   const handleMessageRef = useRef<(message: ServerMessage) => void>(() => undefined);
 
   useEffect(() => {
@@ -1223,7 +1286,7 @@ export function useRemote(config: RemoteConfig | null) {
     if (notifiedCompactionFailuresRef.current.has(key)) return;
     notifiedCompactionFailuresRef.current.add(key);
     const threadTitle = threadsRef.current.find((thread) => thread.id === threadId)?.title ?? 'Codex 任务';
-    void notifyCompactionFailed({ threadId, threadTitle, message: normalizedMessage });
+    void notifyCompactionFailed({ threadId, threadTitle, message: normalizedMessage, ...notificationContext() });
   }, [updateCompactionStatus]);
 
   const observeCompactionSnapshot = useCallback((payload: unknown, threadId: string) => {
@@ -1284,16 +1347,18 @@ export function useRemote(config: RemoteConfig | null) {
   }, []);
 
   const queueAttentionCancellation = useCallback((threadId: string, kind: 'approval' | 'input') => {
+    const scope=notificationContext().deviceScope;
     return notificationQueueRef.current.run(
       `attention:${kind}:${threadId}`,
-      () => cancelThreadAttentionNotification(threadId, kind),
+      () => cancelThreadAttentionNotification(threadId, kind, scope),
     );
   }, []);
 
   const queueApprovalCancellation = useCallback((requestId: string | number) => {
+    const scope=notificationContext().deviceScope;
     return notificationQueueRef.current.run(
       `approval:${String(requestId)}`,
-      () => cancelApprovalNotification(requestId),
+      () => cancelApprovalNotification(requestId, scope),
     );
   }, []);
 
@@ -1356,10 +1421,10 @@ export function useRemote(config: RemoteConfig | null) {
         ticket,
         queue: notificationQueueRef.current,
         operationKey: `attention:${kind}:${threadId}`,
-        schedule: () => notifyThreadAttention({ threadId, threadTitle, kind }),
+        schedule: () => notifyThreadAttention({ threadId, threadTitle, kind, ...notificationContext() }),
         isRelevant: () => attentionStateByThreadRef.current[threadId] === state
           && !(kind === 'approval' && approvalsRef.current.some((approval) => approval.threadId === threadId)),
-        cancel: () => cancelThreadAttentionNotification(threadId, kind),
+        cancel: () => cancelThreadAttentionNotification(threadId, kind, notificationContext().deviceScope),
       }).then((result) => {
         if (result === 'stale') return;
         if (result === 'shown') {
@@ -1383,6 +1448,8 @@ export function useRemote(config: RemoteConfig | null) {
   }, [clearThreadAttentionNotification, queueAttentionCancellation]);
 
   const replaceThreadsAndSyncAttention = useCallback((nextThreads: RemoteThread[]) => {
+    const previous=new Map(threadsRef.current.map(thread=>[thread.id,thread.lastPromptAt??0]));
+    nextThreads=sortThreads(nextThreads.map(thread=>({...thread,lastPromptAt:Math.max(thread.lastPromptAt??0,previous.get(thread.id)??0)})));
     const nextIds = new Set(nextThreads.map((thread) => thread.id));
     for (const threadId of Object.keys(attentionStateByThreadRef.current)) {
       if (!nextIds.has(threadId)) clearThreadAttentionNotification(threadId);
@@ -1458,8 +1525,6 @@ export function useRemote(config: RemoteConfig | null) {
           if (selectedThreadRef.current === normalized.thread.id) {
             const observedTurnId = normalized.currentTurnId ?? normalized.messages.at(-1)?.turnId;
             setMessagesByThread((current) => ({ ...current, [normalized.thread!.id]: reconcileThreadSnapshot(current[normalized.thread!.id] ?? [], normalized.messages, normalized.thread!.id, observedTurnId) }));
-            if (normalized.thread.model) setSelectedModelState(normalized.thread.model);
-            if (normalized.thread.effort) setSelectedEffortState(normalized.thread.effort);
             if (normalized.thread.permissionMode) applyPermissionModeSnapshot(normalized.thread.id, normalized.thread.permissionMode);
             setTurnIds((current) => turnIdsAfterSnapshot(current, normalized.thread!.id, normalized.currentTurnId));
           }
@@ -1580,6 +1645,7 @@ export function useRemote(config: RemoteConfig | null) {
           if (!notifiedTurnIdsRef.current.has(notificationKey)) {
             notifiedTurnIdsRef.current.add(notificationKey);
             void notifyTurnFinished({
+              ...notificationContext(),
               threadId,
               threadTitle,
               status: String(turn?.status ?? (failed ? 'failed' : 'completed')),
@@ -1657,7 +1723,7 @@ export function useRemote(config: RemoteConfig | null) {
           setTodoByThread((current) => ({ ...current, [threadId]: planMessage }));
           setMessagesByThread((current) => ({
             ...current,
-            [threadId]: upsertById(messagesForThread(threadId, current[threadId] ?? []), planMessage),
+            [threadId]: upsertThreadMessage(messagesForThread(threadId, current[threadId] ?? []), planMessage),
           }));
         }
         return;
@@ -1674,14 +1740,14 @@ export function useRemote(config: RemoteConfig | null) {
         const normalized = itemToMessage(
           { type: 'fileChange', id: itemId, changes: params?.changes, status: 'inProgress' },
           threadId,
-          turnId ?? 'turn',
+          turnId,
           0,
         );
         if (normalized) {
           normalized.status = 'streaming';
           setMessagesByThread((current) => ({
             ...current,
-            [threadId]: dedupeMessages(upsertById(messagesForThread(threadId, current[threadId] ?? []), normalized)),
+            [threadId]: dedupeMessages(upsertThreadMessage(messagesForThread(threadId, current[threadId] ?? []), normalized)),
           }));
         }
         return;
@@ -1717,7 +1783,7 @@ export function useRemote(config: RemoteConfig | null) {
           }
           return;
         }
-        const normalized = itemToMessage(item, threadId, turnId ?? 'turn', 0);
+        const normalized = itemToMessage(item, threadId, turnId, 0);
         const timingKey = `${threadId}:${turnId ?? 'turn'}:${itemId}`;
         if (method === 'item/started') {
           itemStartedAtRef.current[timingKey] = typeof params?.startedAtMs === 'number' ? params.startedAtMs : Date.now();
@@ -1738,7 +1804,7 @@ export function useRemote(config: RemoteConfig | null) {
           }
           setMessagesByThread((current) => ({
             ...current,
-            [threadId]: dedupeMessages(upsertById(
+            [threadId]: dedupeMessages(upsertThreadMessage(
               normalized.role === 'user'
                 ? withoutOptimisticMatches(messagesForThread(threadId, current[threadId] ?? []), [normalized])
                 : messagesForThread(threadId, current[threadId] ?? []),
@@ -1761,6 +1827,25 @@ export function useRemote(config: RemoteConfig | null) {
 
   const handleMessage = useCallback(
     (message: ServerMessage) => {
+      if (message.type === 'thread.settings.updated' && message.modelSettings?.threadId === message.threadId) {
+        applyModelSettings(message.modelSettings);
+      }
+      const sideCreation=('requestId' in message&&message.requestId)?pendingSideChatsRef.current.get(message.requestId):undefined;
+      if(sideCreation&&message.type==='thread'){
+        const created=normalizeThreadPayload(message.thread).thread;
+        if(created?.sideChat?.parentThreadId===sideCreation.parentId){
+          try{new SideChatCreationIdentity(localStorage).complete(sideCreation.scope,sideCreation.parentId,sideCreation.clientRequestId);}
+          catch{setLastError('临时聊天已创建，但本地创建记录未能更新；请先从列表打开已有侧聊');}
+          pendingSideChatsRef.current.delete(message.requestId!);
+          deliveryTrackerRef.current.handle({type:'sidechat.created',requestId:message.requestId,threadId:sideCreation.parentId});
+        }else{
+          pendingThreadStartRequestsRef.current.delete(message.requestId!);
+          setLastError('主机返回的临时聊天关联不匹配，请核对后重试');
+        }
+      }
+      deliveryTrackerRef.current.handle(message.type === 'thread.settings.updated' && message.modelSettings?.threadId === message.threadId
+        ? { ...message, type: 'model.settings.confirmed' }
+        : message);
       if (message.type === 'sync.replay') {
         if (message.syncVersion !== syncVersionRef.current) return;
         for (const event of message.events) handleMessageRef.current(event);
@@ -1786,6 +1871,7 @@ export function useRemote(config: RemoteConfig | null) {
       if (typeof message.syncCursor === 'number' && message.syncCursor <= syncCursorRef.current) return;
       switch (message.type) {
         case 'welcome': {
+          resetModelSettings();
           setCodexReady(message.codexReady);
           setLastError('');
           setPhaseDetail(message.codexReady ? '' : 'Bridge 已连接，但 Codex app-server 尚未就绪');
@@ -1868,12 +1954,6 @@ export function useRemote(config: RemoteConfig | null) {
           break;
         case 'models': {
           setModels(message.models);
-          setSelectedModelState((current) => current || message.models.find((model) => model.isDefault)?.model || message.models[0]?.model || '');
-          setSelectedEffortState((current) => {
-            if (current) return current;
-            const defaultModel = message.models.find((model) => model.isDefault) ?? message.models[0];
-            return defaultModel?.defaultReasoningEffort ?? '';
-          });
           break;
         }
         case 'projects.snapshot':
@@ -1971,8 +2051,6 @@ export function useRemote(config: RemoteConfig | null) {
             setSelectedThreadId(normalized.thread.id);
           }
           if (selectedThreadRef.current === normalized.thread.id) {
-            if (normalized.thread.model) setSelectedModelState(normalized.thread.model);
-            if (normalized.thread.effort) setSelectedEffortState(normalized.thread.effort);
             if (normalized.thread.permissionMode) applyPermissionModeSnapshot(normalized.thread.id, normalized.thread.permissionMode);
           }
           break;
@@ -1996,6 +2074,16 @@ export function useRemote(config: RemoteConfig | null) {
           break;
         }
         case 'event':
+          if (message.method === 'codexremote/modelSettings') {
+            const snapshot = record(message.params);
+            if (snapshot && typeof snapshot.threadId === 'string' && typeof snapshot.revision === 'number'
+                && typeof snapshot.editable === 'boolean'
+                && (snapshot.model === null || typeof snapshot.model === 'string')
+                && (snapshot.effort === null || typeof snapshot.effort === 'string')) {
+              applyModelSettings(snapshot as unknown as ThreadModelSettings);
+            }
+            break;
+          }
           handleEvent(message.method, message.params);
           break;
         case 'approvals.snapshot': {
@@ -2044,9 +2132,9 @@ export function useRemote(config: RemoteConfig | null) {
               ticket,
               queue: notificationQueueRef.current,
               operationKey: `approval:${notificationKey}`,
-              schedule: () => notifyApprovalRequested(message.approval),
+              schedule: () => notifyApprovalRequested(message.approval, notificationContext()),
               isRelevant: () => approvalsRef.current.some((approval) => String(approval.wireId) === notificationKey),
-              cancel: () => cancelApprovalNotification(notificationKey),
+              cancel: () => cancelApprovalNotification(notificationKey, notificationContext().deviceScope),
             }).then((result) => {
               if (result === 'shown') return;
               notifiedApprovalIdsRef.current.delete(notificationKey);
@@ -2110,7 +2198,7 @@ export function useRemote(config: RemoteConfig | null) {
       }
       if (typeof message.syncCursor === 'number') syncCursorRef.current = Math.max(syncCursorRef.current, message.syncCursor);
     },
-    [applyPermissionModeSnapshot, clearThreadAttentionNotification, handleEvent, observeCompactionSnapshot, replaceThreadsAndSyncAttention, reportCompactionFailure, setSelectedPermissionMode, showPermissionModeStatus, updateAttentionNotification, updateCompactionStatus, updateThreadState,refreshUserInputs],
+    [applyModelSettings, resetModelSettings, applyPermissionModeSnapshot, clearThreadAttentionNotification, handleEvent, observeCompactionSnapshot, replaceThreadsAndSyncAttention, reportCompactionFailure, setSelectedPermissionMode, showPermissionModeStatus, updateAttentionNotification, updateCompactionStatus, updateThreadState,refreshUserInputs],
   );
   handleMessageRef.current = handleMessage;
 
@@ -2126,13 +2214,14 @@ export function useRemote(config: RemoteConfig | null) {
     cacheHydratedRef.current = false;
     const scope = cacheScope(config.serverUrl, config.pairingToken);
     cacheScopeRef.current = scope;
+    const notificationOwner={active:true,deviceScope:scope};
+    notificationOwnerRef.current=notificationOwner;
 
     setModels([]);
     setSkills([]);
     setProjects([]);setUserInputsByThread({});userInputsRef.current={};invalidateInputConnection();
     inputSubmissionIdsRef.current.clear();answeredInputIdsRef.current.clear();
-    setSelectedModelState('');
-    setSelectedEffortState('');
+    resetModelSettings();
     setSelectedPermissionMode('auto');
     setTodoByThread({});
     setPromptQueueByThread({});
@@ -2161,20 +2250,24 @@ export function useRemote(config: RemoteConfig | null) {
     seenCompactionItemsRef.current = {};
 
     void (async () => {
+      await pruneStoredRemoteCaches();
+      if(cancelled)return;
       const cached = await loadRemoteCache(scope);
       if (cancelled) return;
       if (cached) {
+        lastViewedAtRef.current=cached.lastViewedAtByThread??{};setLastViewedAtByThread(lastViewedAtRef.current);
         setThreads(cached.threads);
         threadsRef.current = cached.threads;
         setMessagesByThread(cached.messagesByThread);
         setHistoryByThread(cached.historyByThread);
-        setSelectedThreadId(cached.selectedThreadId);
-        selectedThreadRef.current = cached.selectedThreadId;
+        setSelectedThreadId(restoreSelectedThread?cached.selectedThreadId:null);
+        selectedThreadRef.current = restoreSelectedThread?cached.selectedThreadId:null;
         serverIdRef.current = cached.serverId;
         syncVersionRef.current = cached.syncVersion;
         syncCursorRef.current = cached.syncCursor;
         threadIndexVersionRef.current = cached.threadIndexVersion;
       } else {
+        lastViewedAtRef.current={};setLastViewedAtByThread({});
         setThreads([]);
         threadsRef.current = [];
         setMessagesByThread({});
@@ -2192,18 +2285,23 @@ export function useRemote(config: RemoteConfig | null) {
       socket = new RemoteSocket({
         serverUrl: config.serverUrl,
         token: config.pairingToken,
-        onMessage: (message) => handleMessageRef.current(message),
+        onMessage: (message) => { if(!cancelled) handleMessageRef.current(message); },
         onPhase: (nextPhase, detail) => {
+          if(cancelled)return;
           setPhase(nextPhase);
           setPhaseDetail(detail ?? '');
-          if (nextPhase !== 'connected') {setCodexReady(false);invalidateInputConnection();}
+          if (nextPhase !== 'connected') {deliveryEpochRef.current++;deliveryTrackerRef.current.close();resetModelSettings();setCodexReady(false);invalidateInputConnection();}
         },
       });
       socketRef.current = socket;
       socket.connect();
 
       appListener = await CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if(cancelled)return;
+        appActiveRef.current=isActive;
         if (isActive) {
+          cacheMaintenanceRef.current();
+          void pruneStoredRemoteCaches(scope);
           socket?.reconnectNow();
           for (const thread of threadsRef.current) {
             if (thread.state === 'waiting_approval' || thread.state === 'waiting_input') {
@@ -2217,12 +2315,23 @@ export function useRemote(config: RemoteConfig | null) {
 
     return () => {
       cancelled = true;
+      deliveryEpochRef.current++;
+      deliveryTrackerRef.current.close();
+      notificationOwner.active=false;
+      notificationGuardRef.current.reset();
+      for(const timer of Object.values(attentionNotificationTimersRef.current))window.clearTimeout(timer);
+      attentionNotificationTimersRef.current={};
+      attentionStateByThreadRef.current={};
+      cacheHydratedRef.current=false;
+      cacheEpochRef.current++;
+      if(cacheSaveTimerRef.current!==null)window.clearTimeout(cacheSaveTimerRef.current);
+      if(permissionModeStatusTimerRef.current!==null)window.clearTimeout(permissionModeStatusTimerRef.current);
       invalidateInputConnection();
       socket?.disconnect();
       if (socketRef.current === socket) socketRef.current = null;
       void appListener?.remove();
     };
-  }, [config, setSelectedPermissionMode, showPermissionModeStatus, updateAttentionNotification,invalidateInputConnection]);
+  }, [config, resetModelSettings, setSelectedPermissionMode, showPermissionModeStatus, updateAttentionNotification,invalidateInputConnection]);
 
   useEffect(() => {
     if (!config || !cacheHydratedRef.current || !cacheScopeRef.current) return;
@@ -2243,6 +2352,7 @@ export function useRemote(config: RemoteConfig | null) {
         threads,
         messagesByThread,
         historyByThread,
+        lastViewedAtByThread,
       };
       cacheWriteRef.current = cacheWriteRef.current
         .catch(() => undefined)
@@ -2254,7 +2364,50 @@ export function useRemote(config: RemoteConfig | null) {
     return () => {
       if (cacheSaveTimerRef.current !== null) window.clearTimeout(cacheSaveTimerRef.current);
     };
-  }, [config, historyByThread, messagesByThread, selectedThreadId, threads]);
+  }, [config, historyByThread, messagesByThread, selectedThreadId, threads,lastViewedAtByThread]);
+
+  const maintainSessionCache=useCallback(()=>{
+    if(!cacheHydratedRef.current)return;
+    const now=Date.now();
+    const active=conversationVisibleRef.current&&appActiveRef.current&&document.visibilityState!=='hidden';
+    const selected=selectedThreadRef.current;
+    const cleaned=expireRemoteCache({schema:4,savedAt:now,syncCursor:0,threadIndexVersion:0,
+      threads:threadsRef.current,selectedThreadId:selected,messagesByThread:messagesByThreadRef.current,
+      historyByThread:historyByThreadRef.current,lastViewedAtByThread:lastViewedAtRef.current},now);
+    const expired=new Set([...Object.keys(messagesByThreadRef.current),...Object.keys(historyByThreadRef.current)]
+      .filter(id=>!Object.hasOwn(cleaned.lastViewedAtByThread??{},id)));
+    if(expired.size){
+      for(const [key,pending] of pendingMessageDeltasRef.current)if(expired.has(pending.threadId))pendingMessageDeltasRef.current.delete(key);
+      messagesByThreadRef.current=cleaned.messagesByThread;setMessagesByThread(cleaned.messagesByThread);
+      historyByThreadRef.current=cleaned.historyByThread;setHistoryByThread(cleaned.historyByThread);
+      const retain=<T,>(values:Record<string,T>)=>Object.fromEntries(Object.entries(values).filter(([id])=>!expired.has(id)));
+      setTodoByThread(retain);setGitDiffByThread(retain);
+    }
+    if(selected&&!cleaned.selectedThreadId){
+      socketRef.current?.send({type:'thread.close',threadId:selected});
+      selectedThreadRef.current=null;setSelectedThreadId(null);
+    }
+    const views={...cleaned.lastViewedAtByThread};
+    if(active&&cleaned.selectedThreadId)views[cleaned.selectedThreadId]=now;
+    if(JSON.stringify(views)!==JSON.stringify(lastViewedAtRef.current)){
+      lastViewedAtRef.current=views;setLastViewedAtByThread(views);
+    }
+  },[]);
+  cacheMaintenanceRef.current=maintainSessionCache;
+  useEffect(()=>{
+    if(!config)return;
+    const timer=window.setInterval(maintainSessionCache,60_000);
+    document.addEventListener('visibilitychange',maintainSessionCache);
+    return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',maintainSessionCache);};
+  },[config,maintainSessionCache]);
+
+  // Only an actually visible conversation refreshes its viewing date.
+  useEffect(()=>{
+    if(selectedThreadId&&conversationVisible&&appActiveRef.current&&document.visibilityState!=='hidden'){
+      const views={...lastViewedAtRef.current,[selectedThreadId]:Date.now()};
+      lastViewedAtRef.current=views;setLastViewedAtByThread(views);
+    }
+  },[selectedThreadId,conversationVisible]);
 
   // Desktop project assignments can change independently from the thread index.
   // Refresh only while the list is visible, in addition to welcome/back navigation.
@@ -2331,10 +2484,56 @@ export function useRemote(config: RemoteConfig | null) {
     if (!sent) setHistoryLoadingByThread((current) => ({ ...current, [threadId]: false }));
   }, [historyLoadingByThread]);
 
-  const sendMessage = useCallback(async (content: string, files: File[] = [], deliveryMode: PromptDeliveryMode = 'auto'): Promise<boolean> => {
-    const threadId = selectedThreadRef.current;
+  const changeModelSettings = useCallback(async (
+    threadId: string,
+    change: { model?: string; effort?: string },
+    attempt?: DraftSendContext,
+  ): Promise<DeliveryOutcome> => {
+    if (!modelSettingsRef.current[threadId]?.editable || pendingModelSettingsRef.current.has(threadId)) {
+      setLastError('请等待电脑确认当前会话的模型设置。');
+      return 'not-sent';
+    }
+    const transport = socketRef.current;
+    const generation = deliveryEpochRef.current;
+    const isCurrent = () => Boolean(transport) && socketRef.current === transport && deliveryEpochRef.current === generation;
+    const requestId = attempt?.requestId ?? createRequestId('model-settings');
+    const operation = dispatchAcknowledgedPrompt({
+      tracker: deliveryTrackerRef.current, requestId, threadId, isCurrent,
+      beforeDispatch: attempt?.beforeDispatch,
+      acceptedTypes: ['model.settings.confirmed'],
+      send: () => transport?.send({ type: 'thread.settings', requestId, threadId, ...change }) ?? false,
+    });
+    pendingModelSettingsRef.current.set(threadId, operation);
+    setPendingModelSettings(new Set(pendingModelSettingsRef.current.keys()));
+    try {
+      const outcome = await operation;
+      if (isCurrent() && outcome !== 'accepted') {
+        setLastError(outcome === 'not-sent' ? '模型设置尚未发送。' : '模型设置未获确认，请核对电脑上的实际值。');
+      }
+      return outcome;
+    } finally {
+      if (pendingModelSettingsRef.current.get(threadId) === operation) {
+        pendingModelSettingsRef.current.delete(threadId);
+        setPendingModelSettings(new Set(pendingModelSettingsRef.current.keys()));
+      }
+    }
+  }, []);
+
+  const chooseModel = useCallback((threadId: string, model: ModelOption, attempt?: DraftSendContext) => {
+    const currentEffort = modelSettingsRef.current[threadId]?.effort;
+    const supported = model.supportedReasoningEfforts.some(option => option.reasoningEffort === currentEffort);
+    const effort = supported ? undefined : model.defaultReasoningEffort ?? undefined;
+    return changeModelSettings(threadId, { model: model.model, effort }, attempt);
+  }, [changeModelSettings]);
+
+  const sendMessage = useCallback(async (content: string, files: File[] = [], deliveryMode: PromptDeliveryMode = 'auto',attempt?:DraftSendContext): Promise<boolean|DeliveryOutcome> => {
+    const threadId = draftSendTarget(selectedThreadRef.current,draftScope,attempt);
+    const transport=socketRef.current;
+    const generation=deliveryEpochRef.current;
+    const isCurrent=()=>Boolean(transport)&&socketRef.current===transport&&deliveryEpochRef.current===generation;
     const text = content.trim();
     if (!threadId || (!text && files.length === 0)) return false;
+    const settingsAtSend = pendingModelSettingsRef.current.get(threadId);
 
     const appendLocalSystemMessage = (title: string, body: string) => {
       const localMessage: RemoteMessage = {
@@ -2353,9 +2552,10 @@ export function useRemote(config: RemoteConfig | null) {
 
     const downloadMatch = text.match(/^\/download\s+(.+)$/i);
     if (downloadMatch) {
-      if (!config) return false;
+      if (!config||!isCurrent()) return false;
       try {
         const result = await saveHostFile({ serverUrl: config.serverUrl, token: config.pairingToken }, downloadMatch[1]!.trim());
+        if(!isCurrent())return 'not-sent';
         appendLocalSystemMessage('文件下载', `${result.fileName} · ${result.size.toLocaleString('zh-CN')} bytes`);
         return true;
       } catch (error) {
@@ -2365,23 +2565,25 @@ export function useRemote(config: RemoteConfig | null) {
     }
 
     if (text === '/compact') {
-      const requestId = createRequestId('compact');
+      const requestId = attempt?.requestId??createRequestId('compact');
       pendingCompactionRequestsRef.current.set(requestId, threadId);
       updateCompactionStatus(threadId, { phase: 'requested', message: '正在请求上下文压缩', automatic: false });
-      const sent = socketRef.current?.send({ type: 'thread.compact', requestId, threadId });
-      if (!sent) {
+      const outcome = await dispatchAcknowledgedPrompt({tracker:deliveryTrackerRef.current,requestId,threadId,isCurrent,beforeDispatch:attempt?.beforeDispatch,
+        send:()=>transport?.send({type:'thread.compact',requestId,threadId})??false,acceptedTypes:['thread.compaction.accepted']});
+      if (outcome==='not-sent') {
         pendingCompactionRequestsRef.current.delete(requestId);
         reportCompactionFailure(threadId, '当前未连接，无法压缩上下文');
       }
-      return Boolean(sent);
+      return outcome;
     }
     if (text === '/status') {
       const thread = threads.find((candidate) => candidate.id === threadId);
+      const settings = modelSettingsRef.current[threadId];
       const elapsed = thread?.currentTurnStartedAt ? Math.max(0, Date.now() - thread.currentTurnStartedAt) : undefined;
       appendLocalSystemMessage('会话状态', [
         `状态：${threadStateLabel(thread?.state ?? 'idle')}`,
         `目录：${thread?.cwd || '未知'}`,
-        `模型：${selectedModel || '主机默认'}${selectedEffort ? ` · ${selectedEffort}` : ''}`,
+        `模型：${settings?.model || '跟随电脑'}${settings?.effort ? ` · ${settings.effort}` : ''}`,
         elapsed != null ? `本轮已用时：${Math.floor(elapsed / 1000)} 秒` : '',
         thread?.tokenUsage ? `Token：${thread.tokenUsage.totalTokens.toLocaleString('zh-CN')}（输入 ${thread.tokenUsage.inputTokens.toLocaleString('zh-CN')} / 输出 ${thread.tokenUsage.outputTokens.toLocaleString('zh-CN')}）` : '',
       ].filter(Boolean).join('\n'));
@@ -2418,44 +2620,25 @@ export function useRemote(config: RemoteConfig | null) {
         setLastError(`未找到模型：${requested}`);
         return false;
       }
-      const effort = model.defaultReasoningEffort ?? '';
-      const sent = socketRef.current?.send({
-        type: 'thread.settings',
-        requestId: createRequestId('settings'),
-        threadId,
-        model: model.model,
-        ...(effort ? { effort } : {}),
-        summary: 'concise',
-        permissionMode: selectedPermissionMode,
-      });
-      if (!sent) return false;
-      setSelectedModelState(model.model);
-      setSelectedEffortState(effort);
-      appendLocalSystemMessage('模型已切换', `${model.displayName || model.model}${effort ? ` · ${effort}` : ''}`);
+      const outcome = await chooseModel(threadId, model, attempt);
+      if (outcome!=='accepted') return outcome;
+      if (isCurrent()) appendLocalSystemMessage('模型已切换', model.displayName || model.model);
       return true;
     }
 
     const effortMatch = text.match(/^\/effort(?::|\s+)([^\s]+)$/i);
     if (effortMatch) {
       const requested = effortMatch[1] ?? '';
-      const activeModel = models.find((candidate) => candidate.model === selectedModel || candidate.id === selectedModel);
+      const currentModel = modelSettingsRef.current[threadId]?.model;
+      const activeModel = models.find((candidate) => candidate.model === currentModel || candidate.id === currentModel);
       const supported = activeModel?.supportedReasoningEfforts.some((option) => option.reasoningEffort === requested);
       if (activeModel && !supported) {
         setLastError(`模型 ${activeModel.displayName || activeModel.model} 不支持思考强度：${requested}`);
         return false;
       }
-      const sent = socketRef.current?.send({
-        type: 'thread.settings',
-        requestId: createRequestId('settings'),
-        threadId,
-        ...(selectedModel ? { model: selectedModel } : {}),
-        effort: requested,
-        summary: 'concise',
-        permissionMode: selectedPermissionMode,
-      });
-      if (!sent) return false;
-      setSelectedEffortState(requested);
-      appendLocalSystemMessage('思考强度已切换', requested);
+      const outcome = await changeModelSettings(threadId, { effort: requested }, attempt);
+      if (outcome!=='accepted') return outcome;
+      if (isCurrent()) appendLocalSystemMessage('思考强度已切换', requested);
       return true;
     }
 
@@ -2476,6 +2659,7 @@ export function useRemote(config: RemoteConfig | null) {
       if (!config) return false;
       try {
         for (const file of files) {
+          if(!isCurrent())return 'not-sent';
           const upload = await uploadRemoteFile({
             serverUrl: config.serverUrl,
             token: config.pairingToken,
@@ -2496,47 +2680,30 @@ export function useRemote(config: RemoteConfig | null) {
       }
     }
 
-    const requestId = createRequestId('turn');
-    const clientUserMessageId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : createRequestId('message');
-    const sent = socketRef.current?.send({
+    for (const pendingSettings of new Set([settingsAtSend, pendingModelSettingsRef.current.get(threadId)])) {
+      if (pendingSettings && (await pendingSettings !== 'accepted' || !isCurrent())) {
+        if (isCurrent()) setLastError('模型设置未获确认，消息未发送，草稿已保留。');
+        return 'not-sent';
+      }
+    }
+    const requestId = attempt?.requestId??createRequestId('turn');
+    const clientUserMessageId = attempt?.clientUserMessageId??(typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : createRequestId('message'));
+    const outcome=await dispatchAcknowledgedPrompt({tracker:deliveryTrackerRef.current,requestId,threadId,isCurrent,beforeDispatch:attempt?.beforeDispatch,
+    send:()=>transport?.send({
       type: 'turn.start',
       requestId,
       threadId,
       text: prompt || `请查看我上传的 ${attachments.length} 个文件。`,
       clientUserMessageId,
       deliveryMode,
-      ...(selectedModel ? { model: selectedModel } : {}),
-      ...(selectedEffort ? { effort: selectedEffort } : {}),
       ...(skill ? { skill: { name: skill.name, path: skill.path } } : {}),
       ...(attachments.length ? { attachments } : {}),
       summary: 'concise',
       permissionMode: selectedPermissionMode,
-    });
-    if (!sent) {
-      setLastError('当前未连接，消息没有发送');
-      return false;
-    }
-    if (deliveryMode !== 'queue') {
-      const optimistic: RemoteMessage = {
-        id: `local_${requestId}`,
-        threadId,
-        turnId: turnIdsRef.current[threadId],
-        role: 'user',
-        content: prompt || `请查看我上传的 ${attachments.length} 个文件。`,
-        createdAt: Date.now(),
-        timestampSource: 'live',
-        status: 'complete',
-        ...(attachments.length ? { attachments: optimisticAttachmentsFromUploads(attachments) } : {}),
-        detail: { clientUserMessageId },
-      };
-      setMessagesByThread((current) => ({
-        ...current,
-        [threadId]: [...messagesForThread(threadId, current[threadId] ?? []), optimistic],
-      }));
-      updateThreadState(threadId, 'running');
-    }
-    return true;
-  }, [config, models, reportCompactionFailure, selectedEffort, selectedModel, selectedPermissionMode, skills, threads, updateCompactionStatus, updateThreadState]);
+    })??false});
+    if(isCurrent()&&outcome!=='accepted')setLastError(outcome==='not-sent'?'消息尚未发送，草稿已保留':'未收到主机确认，草稿已保留；请核对历史后决定是否重试');
+    return outcome;
+  }, [changeModelSettings, chooseModel, config, draftScope, models, reportCompactionFailure, selectedPermissionMode, skills, threads, updateCompactionStatus, updateThreadState]);
 
   const refreshGitDiff = useCallback(() => {
     const threadId = selectedThreadRef.current;
@@ -2593,7 +2760,7 @@ export function useRemote(config: RemoteConfig | null) {
 
   const startThread = useCallback((cwd: string, model?: string, modelProvider?: string) => {
     const normalizedCwd = cwd.trim();
-    if (!isAbsoluteHostPath(normalizedCwd)) {
+    if (normalizedCwd && !isAbsoluteHostPath(normalizedCwd)) {
       setLastError('工作目录必须是电脑上的绝对路径');
       return false;
     }
@@ -2610,34 +2777,40 @@ export function useRemote(config: RemoteConfig | null) {
     return Boolean(sent);
   }, []);
 
+  const startSideChat=useCallback(async(parentThreadId:string):Promise<boolean>=>{
+    if(sideChatCreatingRef.current)return false;
+    const parent=threadsRef.current.find(thread=>thread.id===parentThreadId);
+    if(!draftScope||!parent?.canCreateSideChat){setLastError('此主会话当前不支持新建临时聊天');return false;}
+    const transport=socketRef.current,generation=deliveryEpochRef.current;
+    if(!transport||phase!=='connected'){setLastError('请连接主机后再创建临时聊天');return false;}
+    sideChatCreatingRef.current=true;setSideChatCreating(true);
+    try{
+      const clientRequestId=new SideChatCreationIdentity(localStorage).acquire(draftScope,parentThreadId);
+      const requestId=createRequestId('sidechat');
+      pendingSideChatsRef.current.set(requestId,{scope:draftScope,parentId:parentThreadId,clientRequestId});
+      pendingThreadStartRequestsRef.current.add(requestId);
+      const outcome=await dispatchAcknowledgedPrompt({tracker:deliveryTrackerRef.current,requestId,threadId:parentThreadId,
+        acceptedTypes:['sidechat.created'],isCurrent:()=>socketRef.current===transport&&deliveryEpochRef.current===generation,
+        send:()=>transport.send({type:'thread.sidechat.start',requestId,parentThreadId,clientRequestId})});
+      if(outcome!=='accepted'){
+        pendingThreadStartRequestsRef.current.delete(requestId);
+        setLastError(outcome==='not-sent'?'临时聊天创建请求未发送':'未确认创建结果；再次点击会核对同一次创建，不会重复新建');
+      }
+      return outcome==='accepted';
+    }catch(error){setLastError(error instanceof Error?error.message:'临时聊天创建失败');return false;}
+    finally{sideChatCreatingRef.current=false;setSideChatCreating(false);}
+  },[draftScope,phase]);
+
   const selectModel = useCallback((modelId: string) => {
-    setSelectedModelState(modelId);
-    const model = models.find((candidate) => candidate.model === modelId || candidate.id === modelId);
-    const effort = model?.defaultReasoningEffort ?? '';
-    setSelectedEffortState(effort);
     const threadId = selectedThreadRef.current;
-    if (threadId) socketRef.current?.send({
-      type: 'thread.settings',
-      requestId: createRequestId('settings'),
-      threadId,
-      model: modelId,
-      ...(effort ? { effort } : {}),
-      summary: 'concise',
-    });
-  }, [models]);
+    const model = models.find((candidate) => candidate.model === modelId || candidate.id === modelId);
+    if (threadId && model) void chooseModel(threadId, model);
+  }, [chooseModel, models]);
 
   const selectEffort = useCallback((effort: string) => {
-    setSelectedEffortState(effort);
     const threadId = selectedThreadRef.current;
-    if (threadId) socketRef.current?.send({
-      type: 'thread.settings',
-      requestId: createRequestId('settings'),
-      threadId,
-      ...(selectedModel ? { model: selectedModel } : {}),
-      ...(effort ? { effort } : {}),
-      summary: 'concise',
-    });
-  }, [selectedModel]);
+    if (threadId && effort) void changeModelSettings(threadId, { effort });
+  }, [changeModelSettings]);
 
   const selectPermissionMode = useCallback((permissionMode: PermissionMode) => {
     const threadId = selectedThreadRef.current;
@@ -2682,6 +2855,8 @@ export function useRemote(config: RemoteConfig | null) {
   }, [config]);
 
   const fullRefresh = useCallback(async () => {
+    deliveryEpochRef.current++;
+    deliveryTrackerRef.current.close();
     if (cacheSaveTimerRef.current !== null) {
       window.clearTimeout(cacheSaveTimerRef.current);
       cacheSaveTimerRef.current = null;
@@ -2697,6 +2872,7 @@ export function useRemote(config: RemoteConfig | null) {
     messagesByThreadRef.current = {};
     setHistoryByThread({});
     historyByThreadRef.current = {};
+    lastViewedAtRef.current={};setLastViewedAtByThread({});
     setHistoryLoadingByThread({});
     setTodoByThread({});
     setPromptQueueByThread({});
@@ -2757,7 +2933,7 @@ export function useRemote(config: RemoteConfig | null) {
   const selectedPromptQueue = selectedThreadId ? (promptQueueByThread[selectedThreadId] ?? []) : [];
   const selectedGitDiff = selectedThreadId ? (gitDiffByThread[selectedThreadId] ?? null) : null;
   const selectedSubagents = useMemo(
-    () => selectedThreadId ? threads.filter((thread) => thread.parentThreadId === selectedThreadId) : [],
+    () => selectedThreadId ? threads.filter((thread) => !thread.sideChat&&thread.parentThreadId === selectedThreadId) : [],
     [selectedThreadId, threads],
   );
   const selectedApprovals = useMemo(
@@ -2777,8 +2953,10 @@ export function useRemote(config: RemoteConfig | null) {
     selectedUserInputs,
     userInputsReady,
     answerUserInput,
-    selectedModel,
-    selectedEffort,
+    selectedModel: selectedThreadId ? modelSettingsByThread[selectedThreadId]?.model ?? '' : '',
+    selectedEffort: selectedThreadId ? modelSettingsByThread[selectedThreadId]?.effort ?? '' : '',
+    modelSettingsEditable: Boolean(codexReady && selectedThreadId && modelSettingsByThread[selectedThreadId]?.editable),
+    modelSettingsPending: Boolean(selectedThreadId && pendingModelSettings.has(selectedThreadId)),
     selectedPermissionMode,
     permissionModeStatus,
     threads,
@@ -2808,6 +2986,8 @@ export function useRemote(config: RemoteConfig | null) {
     interrupt,
     resolveApproval,
     startThread,
+    startSideChat,
+    sideChatCreating,
     selectModel,
     selectEffort,
     selectPermissionMode,

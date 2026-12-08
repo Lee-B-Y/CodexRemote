@@ -5,7 +5,7 @@ import { CompactionStatusBar } from './CompactionStatusBar';
 import { Composer } from './Composer';
 import { ConnectionStatus } from './ConnectionStatus';
 import { ConversationContextPanel, isContextMessage, latestReasoning } from './ConversationContextPanel';
-import { ArrowLeftIcon } from './Icons';
+import { ArrowLeftIcon, ChevronRightIcon } from './Icons';
 import { MessageBubble } from './MessageBubble';
 import { GitDiffPanel } from './GitDiffPanel';
 import { PromptQueuePanel } from './PromptQueuePanel';
@@ -14,9 +14,16 @@ import { ElapsedTime } from './ElapsedTime';
 import type {UserInputRequest} from '../types/protocol';
 import {UserQuestionCard} from './QuestionCard';
 import {isGuardianThread} from '../lib/threadVisibility';
+import { sideChatFamily, ThreadFamilyPicker } from './ThreadList';
+import type { DraftSendContext, DraftSendOutcome } from '../lib/draftStore';
+import '../sidechat-navigation.css';
 
 interface ConversationScreenProps {
   thread: RemoteThread;
+  allThreads?: RemoteThread[];
+  onCreateSideChat?: (parentThreadId: string) => Promise<boolean> | boolean;
+  sideChatCreating?: boolean;
+  draftScope?: string;
   messages: RemoteMessage[];
   subagents: RemoteThread[];
   approvals: ApprovalRequest[];
@@ -30,6 +37,8 @@ interface ConversationScreenProps {
   skills: SkillOption[];
   selectedModel: string;
   selectedEffort: string;
+  modelSettingsEditable?: boolean;
+  modelSettingsPending?: boolean;
   selectedPermissionMode: PermissionMode;
   permissionModeStatus: string;
   phase: ConnectionPhase;
@@ -44,7 +53,7 @@ interface ConversationScreenProps {
   onBack: () => void;
   onLoadOlderHistory: () => void;
   onReconnect: () => void;
-  onSend: (content: string, files: File[] | undefined, deliveryMode: PromptDeliveryMode) => Promise<boolean> | boolean;
+  onSend: (content: string, files: File[] | undefined, deliveryMode: PromptDeliveryMode, attempt?: DraftSendContext) => Promise<boolean | DraftSendOutcome> | boolean | DraftSendOutcome;
   onCancelQueuedPrompt: (itemId: string) => void;
   onPromoteQueuedPrompt: (itemId: string) => void;
   onResumePromptQueue: () => void;
@@ -58,6 +67,44 @@ interface ConversationScreenProps {
   onOpenThread: (threadId: string) => void;
   onLoadAttachment: (path: string) => Promise<{ url: string; fileName: string; mimeType: string; size: number }>;
   onDownloadAttachment: (path: string) => void;
+}
+
+export function ConversationSideChatNavigation({ thread, allThreads = [], connected, onOpenThread, onCreateSideChat, sideChatCreating = false }: {
+  thread: RemoteThread;
+  allThreads?: RemoteThread[];
+  connected: boolean;
+  onOpenThread: (threadId: string) => void;
+  onCreateSideChat?: (parentThreadId: string) => Promise<boolean> | boolean;
+  sideChatCreating?: boolean;
+}) {
+  const { main, sideChats } = sideChatFamily(thread, allThreads);
+  const parentThreadId = thread.sideChat?.parentThreadId;
+  const canCreate = connected && Boolean(main?.canCreateSideChat) && Boolean(onCreateSideChat) && !sideChatCreating;
+  const createReason = sideChatCreating ? '正在创建侧聊'
+    : !connected ? '连接后可新建临时聊天'
+    : !main ? '主会话暂未同步，关联后可新建临时聊天'
+    : !main.canCreateSideChat ? '当前会话或桌面接口暂不支持手机创建；请先在电脑端创建临时聊天'
+    : '从主会话创建独立侧聊';
+  return (
+    <nav className="conversation-sidechat-nav" aria-label="主会话与侧聊">
+      <div className="sidechat-family-context">
+        {thread.sideChat && <div className="sidechat-parent-context">
+          <span>{main ? '所属主会话' : '侧聊 · 待关联'}</span>
+          {parentThreadId && <button className="sidechat-parent-link" type="button"
+            onClick={() => onOpenThread(parentThreadId)} title={main?.title || '打开主会话'}>
+            {main?.title || '打开主会话'}
+          </button>}
+        </div>}
+        {main && <ThreadFamilyPicker main={main} sideChats={sideChats} selectedThreadId={thread.id} onSelect={onOpenThread} />}
+      </div>
+      <button className="sidechat-create-button" type="button" disabled={!canCreate} title={createReason}
+        aria-label={sideChatCreating ? '正在新建临时聊天' : '新建临时聊天'}
+        onClick={() => { if (canCreate && main) void onCreateSideChat?.(main.id); }}>
+        {sideChatCreating ? '创建中…' : '＋ 临时聊天'}
+      </button>
+      {!sideChatCreating && !main?.canCreateSideChat && <span className="sidechat-capability-note">{main ? '可切换已有侧聊；新建请在电脑端操作' : '等待关联主会话'}</span>}
+    </nav>
+  );
 }
 
 
@@ -239,7 +286,7 @@ export function resolveConversationEntryAgentNames(
   }
   const resolveTargets = (targets: AgentTarget[]): AgentTarget[] => targets.flatMap((target) => {
     const thread = threadsById.get(target.id);
-    if(guardianIds.has(target.id) || target.guardian || isGuardianThread(thread??target))return [];
+    if(guardianIds.has(target.id) || target.guardian || thread?.sideChat || isGuardianThread(thread??target))return [];
     const candidates = [thread?.agentNickname, target.label, thread?.title]
       .filter((value): value is string => typeof value === 'string' && !isOpaqueAgentLabel(value, target.id));
     const label = candidates[0]?.trim();
@@ -321,7 +368,7 @@ export function visibleConversationContentKey(
   return `${entryKey}::${approvalKey}`;
 }
 
-export function ConversationScreen({ thread, messages, subagents: threadSubagents, approvals, userInputs=[],userInputsReady=false,onAnswerUserInput,compaction, promptQueue, gitDiff, models, skills, selectedModel, selectedEffort, selectedPermissionMode, permissionModeStatus, phase, phaseDetail, running, canInterrupt, currentTurnId, historyHasMore, historyLoading, selectedAgentId, onSelectAgent, onBack, onLoadOlderHistory, onReconnect, onSend, onCancelQueuedPrompt, onPromoteQueuedPrompt, onResumePromptQueue, onRefreshGitDiff, onInterrupt, onSelectModel, onSelectEffort, onSelectPermissionMode, onResolveApproval, onDismissCompaction, onOpenThread, onLoadAttachment, onDownloadAttachment }: ConversationScreenProps) {
+export function ConversationScreen({ thread, allThreads, onCreateSideChat, sideChatCreating, draftScope, messages, subagents: threadSubagents, approvals, userInputs=[],userInputsReady=false,onAnswerUserInput,compaction, promptQueue, gitDiff, models, skills, selectedModel, selectedEffort, modelSettingsEditable = false, modelSettingsPending = false, selectedPermissionMode, permissionModeStatus, phase, phaseDetail, running, canInterrupt, currentTurnId, historyHasMore, historyLoading, selectedAgentId, onSelectAgent, onBack, onLoadOlderHistory, onReconnect, onSend, onCancelQueuedPrompt, onPromoteQueuedPrompt, onResumePromptQueue, onRefreshGitDiff, onInterrupt, onSelectModel, onSelectEffort, onSelectPermissionMode, onResolveApproval, onDismissCompaction, onOpenThread, onLoadAttachment, onDownloadAttachment }: ConversationScreenProps) {
   const streamRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
@@ -339,9 +386,10 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
 
   const visibleMessages = useMemo(() => messages.filter((message) => !isContextMessage(message)), [messages]);
   const reasoning = useMemo(() => latestReasoning(messages, currentTurnId), [currentTurnId, messages]);
+  const indexedThreads = useMemo(() => [...threadSubagents, ...(allThreads ?? []), thread], [allThreads, thread, threadSubagents]);
   const conversationEntries = useMemo(
-    () => resolveConversationEntryAgentNames(groupConsecutiveToolMessages(visibleMessages), threadSubagents),
-    [threadSubagents, visibleMessages],
+    () => resolveConversationEntryAgentNames(groupConsecutiveToolMessages(visibleMessages), indexedThreads),
+    [indexedThreads, visibleMessages],
   );
   const historyEntryGrowth = historyAnchorRef.current
     ? Math.max(0, conversationEntries.length - previousEntryCountRef.current)
@@ -360,7 +408,7 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
   const subagents = useMemo(() => {
     const combined = new Map<string, { id: string; label: string; state: string; thread?: RemoteThread }>();
     for (const agent of threadSubagents) {
-      if(isGuardianThread(agent))continue;
+      if(isGuardianThread(agent) || agent.sideChat)continue;
       combined.set(agent.id, {
         id: agent.id,
         label: agent.agentNickname || agent.title || 'Subagent',
@@ -494,6 +542,19 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
     [models, selectedModel],
   );
   const effortOptions = activeModel?.supportedReasoningEfforts ?? [];
+  const modelOptions = models.filter((model) => !model.hidden);
+  const canEditModel = phase === 'connected' && modelSettingsEditable && !modelSettingsPending;
+  const runIndicatorClass = running
+    ? 'is-running'
+    : thread.state === 'waiting_approval' || thread.state === 'waiting_input'
+      ? 'is-attention'
+      : thread.state === 'error'
+        ? 'is-error'
+        : '';
+  const compactSettingsLabel = [
+    activeModel?.displayName || activeModel?.model || selectedModel || '跟随电脑',
+    selectedEffort,
+  ].filter(Boolean).join(' · ');
 
   return (
     <main className="app-screen conversation-screen">
@@ -506,18 +567,31 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
         <ConnectionStatus phase={phase} detail={phaseDetail} onReconnect={onReconnect} />
       </header>
 
-      <section className="session-toolbar" aria-label="任务设置">
+      <details className="session-settings">
+        <summary>
+          <span className="session-settings-chevron" aria-hidden="true"><ChevronRightIcon /></span>
+          <span>会话设置</span>
+          <span className="session-settings-preview">{modelSettingsPending ? '同步中…' : compactSettingsLabel}</span>
+          <span className={`run-indicator ${runIndicatorClass}`}>
+            <span />
+            <strong>{running ? <>执行中{thread.currentTurnStartedAt && <> · <ElapsedTime startedAt={thread.currentTurnStartedAt} /></>}</> : thread.state === 'waiting_approval' ? '等待授权' : thread.state === 'waiting_input' ? '等待输入' : thread.state === 'error' ? '异常' : thread.state === 'idle' ? '可继续' : thread.state === 'not_loaded' ? '未载入' : '等待同步'}</strong>
+          </span>
+        </summary>
+        <section className="session-toolbar" aria-label="任务设置">
+        <ConversationSideChatNavigation thread={thread} allThreads={allThreads} connected={phase === 'connected'} onOpenThread={onOpenThread} onCreateSideChat={onCreateSideChat} sideChatCreating={sideChatCreating} />
         <label>
           <span>模型</span>
-          <select value={selectedModel} onChange={(event) => onSelectModel(event.target.value)} disabled={phase !== 'connected'}>
-            <option value="">主机默认</option>
-            {models.filter((model) => !model.hidden).map((model) => <option key={model.id} value={model.model}>{model.displayName || model.model}</option>)}
+          <select value={activeModel?.model ?? selectedModel} onChange={(event) => onSelectModel(event.target.value)} disabled={!canEditModel || modelOptions.length === 0}>
+            <option value="" disabled>跟随电脑</option>
+            {selectedModel && (!activeModel || activeModel.hidden) && <option value={activeModel?.model ?? selectedModel} disabled>{activeModel?.displayName || selectedModel}</option>}
+            {modelOptions.map((model) => <option key={model.id} value={model.model}>{model.displayName || model.model}</option>)}
           </select>
         </label>
         <label>
           <span>思考强度</span>
-          <select value={selectedEffort} onChange={(event) => onSelectEffort(event.target.value)} disabled={phase !== 'connected' || effortOptions.length === 0}>
-            <option value="">默认</option>
+          <select value={selectedEffort} onChange={(event) => onSelectEffort(event.target.value)} disabled={!canEditModel || effortOptions.length === 0}>
+            <option value="" disabled>跟随电脑</option>
+            {selectedEffort && !effortOptions.some(option => option.reasoningEffort === selectedEffort) && <option value={selectedEffort} disabled>{selectedEffort}</option>}
             {effortOptions.map((effort) => <option key={effort.reasoningEffort} value={effort.reasoningEffort}>{effort.reasoningEffort}</option>)}
           </select>
         </label>
@@ -531,12 +605,9 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
             <option value="full-access">完全访问</option>
           </select>
         </label>
-        <div className={`run-indicator ${running ? 'is-running' : ''}`}>
-          <span />
-          <strong>{running ? <>执行中{thread.currentTurnStartedAt && <> · <ElapsedTime startedAt={thread.currentTurnStartedAt} /></>}</> : thread.state === 'waiting_approval' ? '等待授权' : thread.state === 'waiting_input' ? '等待输入' : thread.state === 'error' ? '异常' : thread.state === 'idle' ? '可继续' : thread.state === 'not_loaded' ? '未载入' : '等待同步'}</strong>
-        </div>
-        {permissionModeStatus && <div className="permission-mode-status" role="status" aria-live="polite">{permissionModeStatus}</div>}
-      </section>
+        </section>
+      </details>
+      {permissionModeStatus && <div className="permission-mode-status" role="status" aria-live="polite">{permissionModeStatus}</div>}
 
       {subagents.length > 0 && (
         <nav className="agent-strip" aria-label="协作 Subagent">
@@ -615,8 +686,8 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
             {visibleMessages.length === 0 && approvals.length === 0 && (
               <div className="conversation-empty">
                 <img src="/logo.svg?v=4" alt="" />
-                <h2>开始对话</h2>
-                <p>输入指令，Codex 将在电脑上的当前任务中执行。输入 / 可查看手机命令。</p>
+                <h2>{thread.sideChat?.persistent === false ? '临时会话' : '开始对话'}</h2>
+                <p>{thread.sideChat?.persistent === false ? '此会话的早期历史可能仅在电脑端可见。' : '输入指令，Codex 将在电脑上的当前任务中执行。输入 / 可查看手机命令。'}</p>
               </div>
             )}
             {renderedWindow.entries.map((entry) => entry.type === 'message' ? (
@@ -639,7 +710,7 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
                 }}
               >
                 <summary>
-                  <span className="tool-group-disclosure" aria-hidden="true">›</span>
+                  <span className="tool-group-disclosure" aria-hidden="true"><ChevronRightIcon /></span>
                   <strong>工具调用 · {entry.messages.length}</strong>
                   <small>{entry.messages.map((message) => message.toolName || '工具').slice(0, 3).join('、')}{entry.messages.length > 3 ? '…' : ''}</small>
                   <span className="tool-group-summary-actions">
@@ -670,7 +741,7 @@ export function ConversationScreen({ thread, messages, subagents: threadSubagent
       <ConversationContextPanel key={thread.id} thread={thread} messages={messages} />
       <GitDiffPanel snapshot={gitDiff} onRefresh={onRefreshGitDiff} />
       <PromptQueuePanel items={promptQueue} onCancel={onCancelQueuedPrompt} onPromote={onPromoteQueuedPrompt} onResume={onResumePromptQueue} running={running} />
-      <Composer connected={phase === 'connected'} running={running} canInterrupt={canInterrupt} models={models} skills={skills} onSend={onSend} onInterrupt={onInterrupt} />
+      <Composer draftKey={draftScope ? { scope: draftScope, threadId: thread.id } : undefined} connected={phase === 'connected'} running={running} canInterrupt={canInterrupt} models={models} skills={skills} onSend={onSend} onInterrupt={onInterrupt} />
       {selectedAgent && (
         <div className="agent-sheet-backdrop" role="presentation" onClick={() => onSelectAgent(null)}>
           <section className="agent-sheet" role="dialog" aria-modal="true" aria-label={`${selectedAgent.label} Subagent 详情`} onClick={(event) => event.stopPropagation()}>

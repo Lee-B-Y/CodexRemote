@@ -7,7 +7,7 @@ describe("remote cache", () => {
     const raw = { id: "reply", threadId: "thread", turnId: "old-turn", role: "user" as const,
       content: `补充说明\n<send_user_message_question_reply>${JSON.stringify([reply])}</send_user_message_question_reply>`,
       createdAt: 1, status: "complete" as const, attachments: [{ type: "image" as const, name: "test.png", path: "D:/test.png", mimeType: "image/png" }] };
-    const snapshot: RemoteCacheSnapshot = { schema: 4, savedAt: 1, syncCursor: 3, threadIndexVersion: 2,
+    const snapshot: RemoteCacheSnapshot = { schema: 4, savedAt: Date.now(), syncCursor: 3, threadIndexVersion: 2,
       selectedThreadId: "thread", threads: [], messagesByThread: { thread: [raw] }, historyByThread: {} };
     const migrated = sanitizeRemoteCache(snapshot);
     expect(migrated.messagesByThread.thread).toEqual([{ ...raw, content: "补充说明", questionReplies: [reply] }]);
@@ -25,7 +25,7 @@ describe("remote cache", () => {
       createdAt: 2, status: "complete" as const,
     };
     const snapshot: RemoteCacheSnapshot = {
-      schema: 4, savedAt: 1, syncCursor: 0, threadIndexVersion: 1, selectedThreadId: "thread",
+      schema: 4, savedAt: Date.now(), syncCursor: 0, threadIndexVersion: 1, selectedThreadId: "thread",
       threads: [{ id: "thread", title: "task", preview: "", updatedAt: 2, state: "running", unread: 0, cwd: "/tmp", modelProvider: "" }],
       messagesByThread: { thread: [reasoning, durable] }, historyByThread: {},
     };
@@ -47,7 +47,7 @@ describe("remote cache", () => {
     const child = { id: "child-message", threadId: "child", role: "assistant" as const, content: "child", createdAt: 1, status: "complete" as const };
     const parent = { ...child, id: "parent-message", threadId: "parent" };
     const snapshot: RemoteCacheSnapshot = {
-      schema: 4, savedAt: 1, syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "child",
+      schema: 4, savedAt: Date.now(), syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "child",
       threads: [
         { id: "child", title: "Child", preview: "", cwd: "/tmp", modelProvider: "custom", updatedAt: 2, state: "idle", unread: 0 },
         { id: "parent", title: "Parent", preview: "", cwd: "/tmp", modelProvider: "custom", updatedAt: 1, state: "idle", unread: 0 },
@@ -62,7 +62,7 @@ describe("remote cache", () => {
     const child = { id: "child-message", threadId: "child", role: "assistant" as const, content: "child", createdAt: 1, status: "complete" as const };
     const parent = { ...child, id: "parent-message", threadId: "parent" };
     const snapshot: RemoteCacheSnapshot = {
-      schema: 4, savedAt: 1, syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "child",
+      schema: 4, savedAt: Date.now(), syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "child",
       threads: [{ id: "child", title: "Child", preview: "", cwd: "/tmp", modelProvider: "custom", updatedAt: 1, state: "idle", unread: 0 }],
       messagesByThread: { child: [child, parent] },
       historyByThread: {},
@@ -92,9 +92,9 @@ describe("remote cache", () => {
 
   it("bounds persisted histories and removes volatile detail payloads", () => {
     const threads = Array.from({ length: 30 }, (_, index) => ({ id: `t-${index}`, title: `T${index}`, preview: "", cwd: "/tmp", modelProvider: "custom", updatedAt: index, state: "idle" as const, unread: 0 }));
-    const snapshot: RemoteCacheSnapshot = { schema: 4, savedAt: 1, syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "t-0", threads, messagesByThread: Object.fromEntries(threads.map((thread) => [thread.id, Array.from({ length: 510 }, (_, index) => ({ id: `${thread.id}-${index}`, threadId: thread.id, role: "assistant" as const, content: "x", createdAt: index, status: "complete" as const, detail: { large: true } }))])), historyByThread: Object.fromEntries(threads.map((thread) => [thread.id, { nextCursor: null, backwardsCursor: null, hasMore: false, loaded: true }])) };
+    const snapshot: RemoteCacheSnapshot = { schema: 4, savedAt: Date.now(), syncCursor: 2, threadIndexVersion: 3, selectedThreadId: "t-0", threads, messagesByThread: Object.fromEntries(threads.map((thread) => [thread.id, Array.from({ length: 510 }, (_, index) => ({ id: `${thread.id}-${index}`, threadId: thread.id, role: "assistant" as const, content: "x", createdAt: index, status: "complete" as const, detail: { large: true } }))])), historyByThread: Object.fromEntries(threads.map((thread) => [thread.id, { nextCursor: null, backwardsCursor: null, hasMore: false, loaded: true }])) };
     const compacted = compactCache(snapshot);
-    expect(Object.keys(compacted.messagesByThread)).toHaveLength(25);
+    expect(Object.keys(compacted.messagesByThread)).toHaveLength(30);
     expect(compacted.messagesByThread["t-0"]).toHaveLength(500);
     expect(compacted.messagesByThread["t-0"]?.[0]).not.toHaveProperty("detail");
   });
