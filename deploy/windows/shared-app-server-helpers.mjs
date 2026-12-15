@@ -36,6 +36,9 @@ export function sharedAppServerCommand(settings,desktop,inherited){
     if(typeof value!=='string'||!path.win32.isAbsolute(value)||/[\x00-\x1f"]/.test(value))throw Error('Invalid shared '+name);
   }
   const env={...inherited,CODEX_HOME:settings.codexHome};
-  for(const name of ['CODEX_APP_SERVER_WS_URL','CODEX_APP_SERVER_FORCE_CLI','CMR_APP_SERVER_WS_URL'])delete env[name];
+  for(const name of Object.keys(env)){
+    if(['CODEX_APP_SERVER_WS_URL','CODEX_APP_SERVER_FORCE_CLI','CMR_APP_SERVER_WS_URL','CODEX_CODE_MODE_HOST_PATH'].includes(name.toUpperCase()))delete env[name];
+  }
+  env.CODEX_CODE_MODE_HOST_PATH=path.win32.join(desktop.InstallLocation,'app','resources','codex-code-mode-host.exe');
   return {exe:path.win32.join(desktop.InstallLocation,'app','resources','codex.exe'),args:['app-server','--listen',config.url],env};
 }

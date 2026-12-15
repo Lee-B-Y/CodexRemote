@@ -58,7 +58,7 @@ export function supervisorParameters(settings){
   for(const [name,value] of [['localPort',localPort],['remotePort',remotePort]])requireValue(Number.isInteger(value)&&value>=1&&value<=65535,`Invalid ${name}`);
   validateId(serverId);return {localPort,remotePort,serverId};
 }
-export const KIT_WINDOWS_FILES=Object.freeze(['install-tasks.ps1','launch-hidden.vbs','launch.ps1','process-ownership.mjs','supervisor.mjs','shared-host-helpers.mjs','shared-host.mjs','shared-host-common.ps1','prepare-shared-host.ps1','import-shared-host.ps1','shared-app-server-helpers.mjs','shared-app-server-common.ps1','shared-app-server.ps1','SHARED-APP-SERVER.md','install-maintenance.ps1','maintenance-launch.ps1','maintenance-roles.ps1','maintenance.mjs','maintenance-core.mjs','maintenance-release.pub.pem']);
+export const KIT_WINDOWS_FILES=Object.freeze(['install-tasks.ps1','launch-hidden.vbs','launch.ps1','process-ownership.mjs','supervisor.mjs','desktop-runtime.mjs','shared-host-helpers.mjs','shared-host.mjs','shared-host-common.ps1','prepare-shared-host.ps1','import-shared-host.ps1','shared-app-server-helpers.mjs','shared-app-server-common.ps1','shared-app-server.ps1','SHARED-APP-SERVER.md','install-maintenance.ps1','maintenance-launch.ps1','maintenance-roles.ps1','maintenance.mjs','maintenance-core.mjs','maintenance-release.pub.pem']);
 export function isAllowedKitPath(filename){
   if(typeof filename!=='string'||filename.includes('\\')||filename.split('/').some(x=>['','..','.','private','evidence','.codex','.codox'].includes(x)))return false;
   if(KIT_WINDOWS_FILES.some(name=>filename==='deploy/windows/'+name))return true;

@@ -256,6 +256,25 @@ try{Wait-SharedAppServerOwner ${quote(root)} $current $previous;throw 'Foreign l
  assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),'polled');
 });
 
+test('owner runtime paths must belong to the recorded version in this installation',{skip:process.platform!=='win32'},()=>{
+ const result=run([
+   "$ErrorActionPreference='Stop'",
+   '. '+quote(path.join(windows,'shared-app-server-common.ps1')),
+   "$root='D:\\My kit\\windows'",
+   "$record=@{runtimeVersion='26.1212.2500.0';identity=@{executable='D:\\My kit\\windows\\private\\desktop-runtime\\26.1212.2500.0\\app\\resources\\codex.exe'}}",
+   "if(-not (Test-SharedOwnerCli $root $record @('legacy'))){throw 'Runtime rejected'}",
+   "$record.runtimeVersion='26.1209.5187.0'",
+   "if(Test-SharedOwnerCli $root $record @('legacy')){throw 'Cross-version path accepted'}",
+   "$record.identity.executable='D:\\foreign\\codex.exe'",
+   "if(Test-SharedOwnerCli $root $record @('legacy')){throw 'Foreign runtime accepted'}",
+   "$record.runtimeVersion='..\\traversal'",
+   "try{Test-SharedOwnerCli $root $record @('legacy');throw 'Invalid version accepted'}catch{if($_.Exception.Message -notlike '*Invalid packaged runtime*'){throw}}",
+   "[Console]::Write('verified')"
+ ].join('\n'));
+ assert.equal(result.status,0,result.stderr);
+ assert.equal(result.stdout.trim(),'verified');
+});
+
 test('interrupted owner stop resumes only with dead complete identities and no launcher or listener',{skip:process.platform!=='win32'},t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'cmr-shared-app-stopped-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));fs.mkdirSync(path.join(root,'private'));
  const cli='C:\\Program Files\\WindowsApps\\OpenAI.Codex_old\\app\\resources\\codex.exe';

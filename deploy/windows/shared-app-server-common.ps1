@@ -30,6 +30,19 @@ function Get-SharedCurrentDesktop {
   foreach($file in @($cli,$desktop)){if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'Current Desktop package executable is missing; PATH fallback is forbidden'}}
   return [pscustomobject]@{InstallLocation=$package.InstallLocation;Version=[string]$package.Version;Cli=$cli;DesktopExe=$desktop}
 }
+function Get-SharedRuntimeCli {
+  param([string]$WindowsDirectory,[string]$Version)
+  if($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z'){throw 'Invalid packaged runtime version'}
+  return [IO.Path]::GetFullPath((Join-Path $WindowsDirectory ('private\desktop-runtime\'+$Version+'\app\resources\codex.exe')))
+}
+function Test-SharedOwnerCli {
+  param([string]$WindowsDirectory,$Record,[string[]]$LegacyPaths)
+  $actual=[string]$Record.identity.executable
+  if(-not $actual){return $false}
+  if(-not $Record.runtimeVersion){return $actual -in $LegacyPaths}
+  $expected=Get-SharedRuntimeCli $WindowsDirectory $Record.runtimeVersion
+  return $actual -ieq $expected
+}
 function Assert-SharedDesktopClosed {
   param($Desktop)
   $names=@('ChatGPT.exe','Codex.exe',[IO.Path]::GetFileName($Desktop.DesktopExe))
@@ -174,7 +187,7 @@ function Assert-SharedAppServerStopped {
     if($name -eq 'appserver.lock.json'){
       if(-not (Test-SharedCommand $identity $Settings.node @((Join-Path $WindowsDirectory 'supervisor.mjs'),'appserver'))){throw 'Interrupted owner supervisor command differs'}
       $supervisorRecordPid=$recordPid
-    }elseif($record.supervisorPid -ne $supervisorRecordPid -or $record.identity.parentPid -ne $supervisorRecordPid -or $identity.ExecutablePath -notin @($Desktop.Cli,$ActivationDesktop.Cli) -or -not (Test-SharedCommand $identity $identity.ExecutablePath @('app-server','--listen','ws://127.0.0.1:8788'))){throw 'Interrupted owner child CLI command or supervisor identity differs'}
+    }elseif($record.supervisorPid -ne $supervisorRecordPid -or $record.identity.parentPid -ne $supervisorRecordPid -or -not (Test-SharedOwnerCli $WindowsDirectory $record @($Desktop.Cli,$ActivationDesktop.Cli)) -or -not (Test-SharedCommand $identity $identity.ExecutablePath @('app-server','--listen','ws://127.0.0.1:8788'))){throw 'Interrupted owner child CLI command or supervisor identity differs'}
     if(Get-CimInstance Win32_Process -Filter ('ProcessId = '+$recordPid) -ErrorAction Stop){throw 'Recorded owner supervisor or child PID is still alive; no process will be killed during recovery'}
   }
   $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -215,11 +228,11 @@ function Wait-SharedAppServerOwner {
       $process=Get-CimInstance Win32_Process -Filter ('ProcessId = '+[int]$record.pid) -ErrorAction Stop
       $listeners=@(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8788 -State Listen -ErrorAction SilentlyContinue)
       if($listeners.Count){
-        if(-not $process -or $process.ParentProcessId -ne $supervisorPid -or $process.CreationDate.ToUniversalTime() -ne $recordCreated.ToUniversalTime() -or $process.ExecutablePath -ine $record.identity.executable -or $process.CommandLine -cne $record.identity.commandLine -or $process.ExecutablePath -notin $allowedCli -or -not (Test-SharedCommand $process $process.ExecutablePath @('app-server','--listen','ws://127.0.0.1:8788')) -or @($listeners | Where-Object {$_.OwningProcess -ne $process.ProcessId}).Count){throw 'Port 8788 is not owned by the complete recorded current or activation Appx CLI identity'}
+        if(-not $process -or $process.ParentProcessId -ne $supervisorPid -or $process.CreationDate.ToUniversalTime() -ne $recordCreated.ToUniversalTime() -or $process.ExecutablePath -ine $record.identity.executable -or $process.CommandLine -cne $record.identity.commandLine -or -not (Test-SharedOwnerCli $WindowsDirectory $record $allowedCli) -or -not (Test-SharedCommand $process $process.ExecutablePath @('app-server','--listen','ws://127.0.0.1:8788')) -or @($listeners | Where-Object {$_.OwningProcess -ne $process.ProcessId}).Count){throw 'Port 8788 is not owned by the complete recorded current or activation Appx CLI identity'}
         $settings=Get-Content -LiteralPath (Join-Path $WindowsDirectory 'private\settings.json') -Raw | ConvertFrom-Json
         $ownerLock=Get-Content -LiteralPath (Join-Path $WindowsDirectory 'private\appserver.lock.json') -Raw | ConvertFrom-Json
         if($ownerLock.pid -ne $supervisorPid -or -not (Get-SharedRoleTarget $WindowsDirectory $settings (Get-SharedTaskPrefix $settings) 'appserver')){throw 'Port 8788 is not owned by the verified appserver task and launcher tree'}
-        if($process.ExecutablePath -ine $Desktop.Cli){Write-Warning 'Shared AppServer still uses the verified activation Appx CLI after a Desktop update. It remains running; close Desktop and use Rollback then Prepare/Activate when you choose to upgrade its owner.'}
+        if($process.ExecutablePath -ine $Desktop.Cli -and $record.runtimeVersion -ne $Desktop.Version){Write-Warning 'Shared AppServer is running a previous Desktop version. Background maintenance waits for Desktop exit and idle sessions.'}
         return
       }
     }

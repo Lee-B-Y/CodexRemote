@@ -9,7 +9,8 @@ if($ExistingWindowsDirectory){
   $null=Assert-SharedRoleTask $cmrTarget $cmrTargetPrefix 'bridge'
   $cmrTargetPin=Join-Path $cmrTarget 'maintenance-release.pub.pem'
   if((Test-Path -LiteralPath $cmrTargetPin) -and (Get-SharedFileSha256 $cmrTargetPin) -cne (Get-SharedFileSha256 (Join-Path $PSScriptRoot 'maintenance-release.pub.pem'))){throw 'The existing update publisher is different'}
-  $cmrBootstrap=@('launch-hidden.vbs','supervisor.mjs','install-maintenance.ps1','maintenance.mjs','maintenance-core.mjs',
+  $cmrBootstrap=@('desktop-runtime.mjs','shared-app-server-helpers.mjs','shared-app-server-common.ps1',
+    'launch-hidden.vbs','supervisor.mjs','install-maintenance.ps1','maintenance.mjs','maintenance-core.mjs',
     'maintenance-launch.ps1','maintenance-roles.ps1','maintenance-release.pub.pem')
   $cmrBackup=Join-Path $cmrTarget ('private\maintenance-bootstrap-'+[guid]::NewGuid().ToString('N'))
   $null=[IO.Directory]::CreateDirectory($cmrBackup)

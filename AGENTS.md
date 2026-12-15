@@ -2,6 +2,8 @@
 
 先阅读 `docs/LEE-DEPLOYMENT.md`。本目录是已部署源码，分支 `lee/windows-aliyun`，上游固定于 `bbb5daa4a7228d4660ca3471ab88571c879db0ec`。
 
+- 2026-12-15 本机已使用共享 App Server，优先于下方早期记录。启动器按当前用户 Appx 版本校验并复制配套执行文件，8788 的预期进程路径为 `deploy/windows/private/desktop-runtime/<版本号>/app/resources/codex.exe`。首次切换等待桌面退出且会话空闲，或下次登录启动。检查实际进程与 `private/appserver.child.json`，不要按旧 WindowsApps 路径判定归属。请保留运行中版本的目录。
+
 - 2026-11-22，Desktop 26.1117.4957.0 的旧 `codex-ipc` 仍无法连接。公网历史读取已复核通过。手机发送的共享 App Server 方案已准备，尚待退出桌面后启用。使用 `artifacts/windows/activate-codexremote-20261122.cmd` 启用，然后点击原 ChatGPT 图标。同目录 `launch-codexremote-20261122.cmd` 可显式启动，`rollback-codexremote-20261122.cmd` 可回退。隔离联调验证了断线重连和 Bridge 重启后同一指令只执行一次。实际图标启动、手机发送、桌面同步和工具仍待验收。详见 `deploy/windows/SHARED-APP-SERVER.md`。
 
 - 2026-11-20已发布lee.7/1207（原签名），加入按设备/凭据/真实聊天ID隔离的文字和Blob草稿、回执后CAS清理、未知不自动重发、七天查看清理及已有临时聊天主菜单分组。S25最近实装仍lee.4，未连接手机，不能把发布当作实装。详见docs/drafts-sidechats.md。当前stdio生产入口不支持手机创建侧聊：Desktop-owned父会话有writer锁，helper正式attach fork会-32600，不能关闭父writer或复制rollout绕过。可选共享AppServer代码、迁移工具及本机Prepare已完成，但未激活；使用artifacts/windows/activate-shared-codex-20261120.cmd显式启用，须用户先退出Desktop。激活后使用launch-shared-codex-20261120.cmd启动，普通开始菜单不继承进程环境。真实桌面模型/审批/工具及手机创建仍待切换后验收，未经用户退出Desktop不要代关当前桌面。

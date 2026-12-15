@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
+import { prepareDesktopRuntime, verifyAppServerSupport } from "./desktop-runtime.mjs";
 import { UPDATE_BASE, MAX_MANIFEST, validateManifest, validateArtifact, chooseMaintenance, applyRelease } from "./maintenance-core.mjs";
 
 const windows = path.dirname(fileURLToPath(import.meta.url));
@@ -211,6 +212,12 @@ async function main() {
     owner.listenerPath && owner.listenerPath.toLowerCase()!==owner.cli.toLowerCase());
   if(!state.pending && !ownerDrift && !(release?.sequence>state.highest))return;
   if(!bridge.desktopClosed){console.log("Update staged, waiting for Codex Desktop to exit");return;}
+  // Fail before pausing the Bridge or stopping a healthy owner on a partial Store update.
+  if(ownerDrift){
+    const runtime=prepareDesktopRuntime(privateDir,{Version:owner.desktopVersion,InstallLocation:owner.installLocation});
+    verifyAppServerSupport(runtime);
+    if(runtime.executable.toLowerCase()!==owner.cli.toLowerCase())throw Error("Runtime preflight path mismatch");
+  }
   write("lease.json",{expires:Date.now()+180_000});
   try {
     await sleep(600);
@@ -226,6 +233,9 @@ async function main() {
     }
     const actions=chooseMaintenance({release,highest:state.highest,desktopClosed:freshBridge.desktopClosed,quiet:idle,ownerDrift});
     if(actions.includes("appserver") && freshOwner.listenerPath?.toLowerCase()!==freshOwner.cli.toLowerCase()){
+      if(!freshOwner.managedTask || !freshOwner.codeModePresent || freshOwner.listener!==1 ||
+          freshOwner.cli!==owner.cli || freshOwner.listenerPath!==owner.listenerPath)
+        throw Error("Desktop or shared listener changed during maintenance");
       write("owner-repair.json",{target:freshOwner.desktopVersion});
       await roleAction("stop","appserver");
       await roleAction("start","appserver");

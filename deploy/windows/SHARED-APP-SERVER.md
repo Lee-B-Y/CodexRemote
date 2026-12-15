@@ -31,7 +31,9 @@ Plans prepared without `-OrdinaryLaunch` set the address for the launched Deskto
 
 The launch command waits for the independently owned local App Server before starting Desktop. With `-OrdinaryLaunch`, allow the login task to start the App Server before opening the icon after sign-in.
 
-After a Desktop package update, `-Launch` accepts a still-running owner only when its complete recorded process identity, exact loopback arguments, supervisor, launcher and task match either the current Appx CLI or the CLI recorded by this activation. A historical owner produces a warning and keeps running. To upgrade it deliberately, close Desktop, run this plan's `-Rollback`, then `-Prepare` a new plan and explicitly activate that plan. The tool does not silently restart a shared owner to match a version number.
+The scheduled owner runs the current user's packaged CLI from a verified, versioned copy under `private/desktop-runtime/<Appx version>/app/resources`. Its code-mode host and bundled Windows helpers live alongside it. Removing the prior Store package during an update leaves the running owner's tools available. Each launch compares the local files to the current package using SHA-256. Never distribute the private runtime directory.
+
+After a Desktop package update, `-Launch` checks the recorded runtime version and exact local path, process identity, loopback arguments, supervisor, launcher and task. Legacy owners can still use the current or activation Appx CLI. Maintenance checks for a new runtime at login and every ten minutes. It waits for Desktop exit and idle sessions before switching the owner. This also migrates an existing owner that still runs from WindowsApps. The original ChatGPT icon continues to work.
 
 The isolated dual-client probe is not production acceptance. External AppServer mode can alter Desktop-specific tools and runtime environment. After authorized activation, verify real model operation, approvals, history and Desktop tools separately. A launched process or listening port does not establish that parity.
 

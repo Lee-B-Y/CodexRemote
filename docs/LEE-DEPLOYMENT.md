@@ -1,5 +1,7 @@
 # Lee 的 CodexRemote 部署与维护
 
+2026-12-15 更新。当前使用普通桌面入口和共享 App Server。桌面升级后，WindowsApps 旧版本的路径消失，后台尝试启动旧版工具时失败。启动器改为按 Appx 版本在私有目录保存同一套 CLI 和执行工具。实际切换由维护任务在桌面退出、共享会话空闲后执行，或在下次登录启动。验证时确认 8788 的进程路径位于 `private/desktop-runtime`，并在独立会话调用工具。详见[维护说明](shared-domain-windows.md#后台维护)。下方日期较早的记录仅供追溯。
+
 2026-11-22 当前状态。lee.7/1207 已发布，最近确认安装为 lee.4。Desktop 26.1117.4957.0 的旧命名管道不可用，公网可以读取已保存历史。Windows 已准备支持原 ChatGPT 图标的共享 App Server 迁移，生产仍使用 stdio，手机发送有待启用和实机验收。手机自动排队和新建临时聊天在共享直接控制模式中仍不可用。详见 [共享模式迁移](../deploy/windows/SHARED-APP-SERVER.md)。
 
 启用前等活动任务结束并退出 Desktop。运行 `artifacts/windows/activate-codexremote-20261122.cmd`，成功后点击原 ChatGPT 图标。启动备用入口为 `launch-codexremote-20261122.cmd`，回退入口为 `rollback-codexremote-20261122.cmd`。两者与启用入口绑定同一份私有方案。回退也需要先退出 Desktop。

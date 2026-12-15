@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import {matchesCommand,sameProcess,hasLivingParent} from './process-ownership.mjs';
 import {supervisorParameters,validateDesktop} from './shared-host-helpers.mjs';
+import {prepareDesktopRuntime,verifyAppServerSupport,pruneDesktopRuntimes} from './desktop-runtime.mjs';
 import {sharedAppServerConfiguration,sharedAppServerCommand,bridgeSharedEnvironment,publishChildRecord} from './shared-app-server-helpers.mjs';
 
 const directory=path.dirname(fileURLToPath(import.meta.url));
@@ -72,6 +73,7 @@ function reconcileChild(){
   const filename=path.join(privateDir,role+'.child.json');
   if(!fs.existsSync(filename))return;
   const record=JSON.parse(fs.readFileSync(filename,'utf8')),actual=readProcess(record.pid);
+  if(!actual){fs.unlinkSync(filename);return;}
   const expected=role==='bridge'?{exe:settings.node,args:[path.join(root,'apps/server/dist/index.js')]}:role==='appserver'?appServerCommand():tunnelCommand();
   if(actual&&sameProcess(record,actual,expected)){
     const stopped=spawnSync(path.join(process.env.SystemRoot,'System32','taskkill.exe'),['/PID',String(record.pid),'/T','/F'],{windowsHide:true,encoding:'utf8'});
@@ -94,18 +96,20 @@ function currentDesktop(){
   return {...packageInfo,executable};
 }
 function appServerCommand(){
-  const desktop=currentDesktop();
-  const command=sharedAppServerCommand(settings,desktop,process.env);
-  const host=path.join(desktop.InstallLocation,'app','resources','codex-code-mode-host.exe');
-  delete command.env.CODEX_CODE_MODE_HOST_PATH;
-  if(fs.existsSync(host))command.env.CODEX_CODE_MODE_HOST_PATH=host;
-  writeLog('App Server '+desktop.Version+' CLI: '+command.exe+' code mode: '+(command.env.CODEX_CODE_MODE_HOST_PATH??'bundled default'));
+  const runtime=prepareDesktopRuntime(privateDir,currentDesktop());
+  verifyAppServerSupport(runtime);
+  const command=sharedAppServerCommand(settings,runtime,process.env);
+  command.runtimeVersion=runtime.Version;
+  writeLog('App Server '+runtime.Version+' CLI: '+command.exe+' code mode: '+runtime.host);
   return command;
 }
 function bridgeCommand(){
-  const packageInfo=currentDesktop(),executable=packageInfo.executable;
-  return {exe:settings.node,args:[path.join(root,'apps/server/dist/index.js')],env:bridgeSharedEnvironment(settings,{...process.env,
+  const desktop=currentDesktop();
+  const packageInfo=sharedAppServerConfiguration(settings)?prepareDesktopRuntime(privateDir,desktop):desktop;
+  const executable=packageInfo.executable;
+  return {exe:settings.node,args:[path.join(root,'apps/server/dist/index.js')],runtimeVersion:packageInfo.host?packageInfo.Version:undefined,env:bridgeSharedEnvironment(settings,{...process.env,
     CODEX_HOME:settings.codexHome,CODEX_BIN:executable,CMR_DESKTOP_INSTALL_DIRECTORY:packageInfo.InstallLocation,
+    CODEX_CODE_MODE_HOST_PATH:packageInfo.host,
     CMR_HOST:'127.0.0.1',CMR_PORT:String(localPort),CMR_TOKEN:settings.token,CMR_SERVER_ID:serverId,
     CMR_STATE_DIRECTORY:path.join(privateDir,'state'),CMR_WINDOWS_MAINTENANCE_LEASE:path.join(privateDir,'maintenance','lease.json'),
     CMR_WINDOWS_RELEASE_SEQUENCE:directory===launchDirectory?'0':path.basename(root),CMR_ALLOWED_ORIGINS:settings.publicUrl,
@@ -138,9 +142,14 @@ try{
       childFinished=new Promise(resolve=>{child.once('error',error=>resolve(String(error)));child.once('exit',(code,signal)=>resolve('exit code='+code+' signal='+signal));});
       const pidFile=path.join(privateDir,role+'.child.json');
       const childRecord={pid:child.pid,supervisorPid:process.pid,startedAt:new Date().toISOString()};
+      if(command.runtimeVersion)childRecord.runtimeVersion=command.runtimeVersion;
       const identity=readProcess(child.pid);
       if(!matchesCommand(identity,command))throw Error('Spawned child identity is unavailable or differs from its command');
       publishChildRecord(pidFile,{...childRecord,identity});
+      if(role==='appserver'){
+        try{pruneDesktopRuntimes(privateDir,command.runtimeVersion);}
+        catch(error){writeLog('Runtime cleanup deferred: '+error.message);}
+      }
       for(const stream of [child.stdout,child.stderr]){
         let pending='';stream.setEncoding('utf8');stream.on('data',chunk=>{pending=(pending+chunk).slice(-8192);let at;while((at=pending.indexOf('\n'))>=0){writeLog(pending.slice(0,at));pending=pending.slice(at+1);}});
       }

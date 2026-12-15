@@ -57,7 +57,8 @@ if($Action -eq 'inspect'){
   [pscustomobject]@{
     desktopClosed=$closed
     desktopVersion=$desktop.Version
-    cli=$desktop.Cli
+    installLocation=$desktop.InstallLocation
+    cli=Get-SharedRuntimeCli $PSScriptRoot $desktop.Version
     codeModePresent=(Test-Path -LiteralPath (Join-Path $desktop.InstallLocation 'app\resources\codex-code-mode-host.exe') -PathType Leaf)
     listener=$listener.Count
     listenerPath=if($process){$process.ExecutablePath}else{$null}

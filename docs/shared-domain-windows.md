@@ -63,6 +63,10 @@ Start-ScheduledTask -TaskName CodexRemote-office-pc-tunnel
 
 ## 后台维护
 
+共享后台从当前用户的 Appx 读取 CLI、代码执行宿主和 Windows 配套工具，将同一版本保存到 `deploy/windows/private/desktop-runtime/<版本号>/app/resources`。启动时逐个核对 SHA-256，先验证新版本能运行，再切换。旧后台继续使用自己的文件，避免微软商店清理旧包时丢失 `codex-code-mode-host.exe`。启动器保留当前版本、上一个缓存版本和 Bridge 正在引用的版本。
+
+本次改动涉及安装目录中的启动器。已使用原维护任务的电脑可以用下方命令更新启动器，单独更新 Bridge 版本不会替换这些文件。首次切换会等待桌面完全退出且任务空闲。检查 `private/appserver.child.json` 中的 `runtimeVersion` 和 `identity.executable`，并与 8788 的实际监听进程核对。运行时目录仅保存在本机。
+
 现有安装请用收到的可信新版接入包，在运行 Codex Desktop 的同一 Windows 账号下执行一次。参数是原安装里的 `deploy\windows`，可从原 Bridge 计划任务的启动器路径确认。新安装由 `install-tasks.ps1` 完成这一步。
 
 ```powershell
