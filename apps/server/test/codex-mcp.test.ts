@@ -36,6 +36,49 @@ describe("Codex Desktop MCP tools", () => {
     expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/read", "thread/resume", "thread/read", "turn/start"]);
   });
 
+  it("uses the requested settings when resuming and continuing a saved conversation", async () => {
+    let started = false;
+    let loaded = false;
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      if (method === "thread/resume") loaded = true;
+      if (method === "turn/start") {
+        started = true;
+        return { turn: { id: "test-turn", status: "inProgress" } };
+      }
+      return { thread: { id: original, status: { type: loaded ? "idle" : "notLoaded" },
+        model: started ? "gpt-6.2-sol" : "another-model", reasoningEffort: started ? "medium" : "high" } };
+    });
+    const call = await connect(request);
+    const response = await call("codex_send_message", {
+      threadId: original, prompt: "Continue", model: "gpt-6.2-sol", effort: "medium", waitSeconds: 0,
+    });
+    expect(response.structuredContent).toMatchObject({ thread: { id: original, model: "gpt-6.2-sol", reasoningEffort: "medium" } });
+    expect(request).toHaveBeenCalledWith("turn/start", expect.objectContaining({ threadId: original, model: "gpt-6.2-sol", effort: "medium" }));
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/read", "thread/resume", "thread/read", "turn/start", "thread/read"]);
+  });
+
+  it.each(["codex_new_thread", "codex_fork_thread"])("sets model and effort during %s and returns the settings reported by Codex", async (name) => {
+    const creationMethod = name === "codex_new_thread" ? "thread/start" : "thread/fork";
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      if (method === "thread/read") return { thread: { id: original, status: { type: "idle" } } };
+      if (method === creationMethod) return { thread: { id: branch }, model: "test-model", modelProvider: "OpenAI", reasoningEffort: "model-specific-effort" };
+      if (method === "thread/name/set") return {};
+      throw new Error("Unexpected method");
+    });
+    const call = await connect(request);
+    const response = await call(name, {
+      ...(name === "codex_new_thread" ? { cwd: process.cwd() } : { threadId: original }),
+      model: "test-model", modelProvider: "OpenAI", effort: "model-specific-effort",
+    });
+    expect(response.structuredContent).toMatchObject({ thread: { id: branch, model: "test-model", modelProvider: "OpenAI", reasoningEffort: "model-specific-effort" } });
+    expect(request).toHaveBeenCalledWith(creationMethod, expect.objectContaining({
+      model: "test-model", modelProvider: "OpenAI", config: { model_reasoning_effort: "model-specific-effort" },
+    }));
+    expect(request.mock.calls.map(([method]) => method)).toEqual([
+      ...(name === "codex_fork_thread" ? ["thread/read"] : []), creationMethod, "thread/name/set",
+    ]);
+  });
+
   it("leaves a busy thread alone and does not retry an uncertain dispatch", async () => {
     let status = "active";
     const request = vi.fn(async (method: string) => {

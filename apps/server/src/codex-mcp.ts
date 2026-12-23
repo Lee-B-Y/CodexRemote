@@ -16,6 +16,10 @@ type Request = AppServerBridge["request"];
 const threadId = z.uuid().describe("ID returned by the shared Codex App Server.");
 const cursor = z.string().max(2048).optional();
 const title = z.string().trim().min(1).max(120).optional();
+const model = z.string().trim().min(1).max(200).optional().describe("Codex model ID, for example gpt-6.2-sol.");
+const modelProvider = z.string().trim().min(1).max(120).optional().describe("Codex model provider ID when the model is not on the default provider.");
+const effort = z.string().trim().min(1).max(80).optional()
+  .describe("Reasoning effort advertised for the chosen model by codex_list_models, for example medium.");
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
@@ -32,13 +36,15 @@ function excerpt(value: unknown, limit: number): string | undefined {
   return value.length <= limit ? value : value.slice(0, limit) + "\n[truncated]";
 }
 
-function threadInfo(thread: Entry) {
+function threadInfo(thread: Entry, settings: Entry = {}) {
   if (typeof thread.id !== "string") throw new Error("The shared App Server did not return a thread ID.");
   return {
     id: thread.id,
     title: excerpt(thread.name || thread.preview, 220),
     cwd: thread.cwd,
-    model: thread.model,
+    model: settings.model ?? thread.model,
+    modelProvider: settings.modelProvider ?? thread.modelProvider,
+    reasoningEffort: settings.reasoningEffort !== undefined ? settings.reasoningEffort : thread.reasoningEffort,
     updatedAt: thread.updatedAt,
     status: thread.status,
     projectId: thread.projectId,
@@ -115,8 +121,8 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
     }
   }
 
-  async function ensureNamed(thread: Entry, name: string, details: Entry = {}) {
-    const info = threadInfo(thread);
+  async function ensureNamed(response: Entry, name: string, details: Entry = {}) {
+    const info = threadInfo(object(response.thread), response);
     try {
       await request("thread/name/set", { threadId: info.id, name });
       return result({ ...details, thread: { ...info, title: name } });
@@ -139,7 +145,7 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
       limit: input.limit, cursor: input.cursor, searchTerm: input.search, attachedToThreadId: input.parentThreadId,
       archived: false, sortKey: "updated_at", sortDirection: "desc",
     }));
-    return result({ threads: records(page.data).map(threadInfo), nextCursor: page.nextCursor ?? null });
+    return result({ threads: records(page.data).map(thread => threadInfo(thread)), nextCursor: page.nextCursor ?? null });
   });
 
   mcp.registerTool("codex_read_thread", {
@@ -153,9 +159,18 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
     return result({ thread: threadInfo(thread), turns: records(page.data).map(turn => turnInfo(turn, limit)), nextCursor: page.nextCursor ?? null });
   });
 
+  mcp.registerTool("codex_list_models", {
+    description: "List models available from the shared Codex Desktop App Server, including each model's supported reasoning efforts.",
+    inputSchema: z.object({ limit: z.number().int().min(1).max(100).default(50), cursor }),
+    annotations: readOnly,
+  }, async (input) => {
+    const page = object(await request("model/list", { limit: input.limit, cursor: input.cursor }));
+    return result({ models: records(page.data), nextCursor: page.nextCursor ?? null });
+  });
+
   mcp.registerTool("codex_new_thread", {
-    description: "Create a saved Codex Desktop conversation. Supply an existing local project folder or omit cwd for a projectless Codex workspace. Use codex_send_message to run a prompt.",
-    inputSchema: z.object({ cwd: z.string().max(1024).optional(), title }),
+    description: "Create a saved Codex Desktop conversation. Supply an existing local project folder or omit cwd for a projectless Codex workspace. Use model, modelProvider, and effort to choose the defaults for this conversation. Use codex_send_message to run a prompt.",
+    inputSchema: z.object({ cwd: z.string().max(1024).optional(), title, model, modelProvider, effort }),
     annotations: write,
   }, async (input) => {
     await beforeWrite();
@@ -163,15 +178,20 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
     if (!isAbsolute(cwd) || cwd.startsWith("\\\\") || cwd.startsWith("//") || !(await stat(cwd)).isDirectory()) {
       throw new Error("cwd must be an existing absolute local directory.");
     }
-    const response = await dispatch("thread/start", { cwd, ephemeral: false, historyMode: "paginated" });
+    const response = await dispatch("thread/start", {
+      cwd, ephemeral: false, historyMode: "paginated",
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
+      ...(input.effort ? { config: { model_reasoning_effort: input.effort } } : {}),
+    });
     // Naming persists the empty thread so it can appear in Desktop and survive a restart.
-    return ensureNamed(object(response.thread), input.title ?? "Antigravity 新对话");
+    return ensureNamed(response, input.title ?? "Antigravity 新对话");
   });
 
   mcp.registerTool("codex_fork_thread", {
-    description: "Create a separate Codex conversation with the source conversation's history. Optionally fork through a specific completed turn (inclusive), or attach the branch as a Desktop side chat. The source conversation is preserved.",
+    description: "Create a separate Codex conversation with the source conversation's history. Optionally fork through a specific completed turn (inclusive), or attach the branch as a Desktop side chat. The source conversation is preserved. Supplied model, modelProvider, and effort override the branch defaults.",
     inputSchema: z.object({
-      threadId, throughTurnId: z.string().min(1).max(256).optional(), attached: z.boolean().default(false), title,
+      threadId, throughTurnId: z.string().min(1).max(256).optional(), attached: z.boolean().default(false), title, model, modelProvider, effort,
     }),
     annotations: write,
   }, async (input) => {
@@ -180,20 +200,24 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
     if (source.ephemeral === true) throw new Error("Choose a saved, non-ephemeral conversation.");
     const response = await dispatch("thread/fork", {
       threadId: input.threadId, lastTurnId: input.throughTurnId, attachToSource: input.attached, excludeTurns: true,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}),
+      ...(input.effort ? { config: { model_reasoning_effort: input.effort } } : {}),
     });
     const fork = object(response.thread);
     if (fork.id === input.threadId) throw new Error("The shared App Server did not return a separate branch.");
-    return ensureNamed(fork, input.title ?? "分支：" + (excerpt(source.name || source.preview, 98) || input.threadId), {
+    return ensureNamed(response, input.title ?? "分支：" + (excerpt(source.name || source.preview, 98) || input.threadId), {
       sourceThreadId: input.threadId, attached: input.attached,
     });
   });
 
   mcp.registerTool("codex_send_message", {
-    description: "Run Codex on a saved Desktop conversation. Resumes an unloaded thread in the existing shared App Server. Reports an already active conversation without starting a duplicate turn. If a turn is still running, read the same thread later.",
+    description: "Run Codex on a saved Desktop conversation. Resumes an unloaded thread in the existing shared App Server. Optional model and effort override the settings for this turn and subsequent turns. Reports an already active conversation without starting a duplicate turn. If a turn is still running, read the same thread later.",
     inputSchema: z.object({
       threadId,
       prompt: z.string().min(1).max(30000).refine(value => value.trim().length > 0),
       waitSeconds: z.number().int().min(0).max(20).default(12),
+      model, effort,
     }),
     annotations: write,
   }, async (input, extra) => {
@@ -214,6 +238,8 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
       extra.signal.throwIfAborted();
       const response = await dispatch("turn/start", {
         threadId: id, clientUserMessageId: randomUUID(), input: [{ type: "text", text: input.prompt, text_elements: [] }],
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.effort ? { effort: input.effort } : {}),
       });
       turn = object(response.turn);
       if (typeof turn.id !== "string") throw new Error("The turn was not confirmed. Read the thread before sending again.");
@@ -222,6 +248,7 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
     }
 
     const stop = Date.now() + input.waitSeconds * 1000;
+    let note: string | undefined;
     try {
       while (Date.now() < stop && turn.status === "inProgress") {
         const page = await history(id, 4);
@@ -230,11 +257,13 @@ export function createCodexMcp(request: Request, beforeWrite: () => Promise<void
         if (turn.status === "inProgress") await delay(Math.min(1000, Math.max(0, stop - Date.now())), undefined, { signal: extra.signal });
       }
     } catch {
-      return result({ threadId: id, turn: turnInfo(turn, 6000), note: "The turn was accepted. Refresh the conversation to get its current status." });
+      note = "The turn was accepted. Refresh the conversation to get its current status.";
     }
-    return result({ threadId: id, turn: turnInfo(turn, 6000), ...(turn.status === "inProgress" ? {
-      note: "The turn is still running. Read this conversation again for its reply or handle a pending approval in Codex.",
-    } : {}) });
+    if (!note && turn.status === "inProgress") {
+      note = "The turn is still running. Read this conversation again for its reply or handle a pending approval in Codex.";
+    }
+    const settings = (input.model || input.effort) && !extra.signal.aborted ? await read(id).catch(() => undefined) : undefined;
+    return result({ threadId: id, turn: turnInfo(turn, 6000), note, ...(settings ? { thread: threadInfo(settings) } : {}) });
   });
 
   return mcp;
