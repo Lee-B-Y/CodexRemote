@@ -13,7 +13,9 @@
   },
   "dependencies": {
     "@codex-mobile/protocol": "0.3.2",
-    "ws": "^8.18.3"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "ws": "^8.18.3",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

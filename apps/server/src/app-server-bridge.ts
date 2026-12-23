@@ -33,6 +33,8 @@ export interface AppServerBridgeOptions {
   env?: NodeJS.ProcessEnv;
   expectedCodexHome?: string;
   websocketUrl?: string;
+  clientInfo?: { name: string; title: string; version: string };
+  receivesElicitation?: boolean;
 }
 
 export class AppServerBridge extends EventEmitter {
@@ -111,14 +113,14 @@ export class AppServerBridge extends EventEmitter {
 
   private async initializeConnection(): Promise<void> {
     const initializeResult = await this.request("initialize", {
-        clientInfo: { name: "codex-mobile-remote", title: "Codex Mobile Remote", version: "0.3.2" },
+        clientInfo: this.options.clientInfo ?? { name: "codex-mobile-remote", title: "Codex Mobile Remote", version: "0.3.2" },
         capabilities: {
           experimentalApi: true,
           requestAttestation: false,
           // node_repl exposes Computer Use approvals through MCP elicitation.
           // Without this capability nodeRepl.createElicitation is absent and
           // every native Computer Use call fails before reaching the phone.
-          mcpServerOpenaiFormElicitation: true,
+          mcpServerOpenaiFormElicitation: this.options.receivesElicitation ?? true,
         },
       });
       if (this.options.expectedCodexHome) {

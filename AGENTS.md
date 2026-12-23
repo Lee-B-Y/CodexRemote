@@ -2,6 +2,8 @@
 
 先阅读 `docs/LEE-DEPLOYMENT.md`。本目录是已部署源码，分支 `lee/windows-aliyun`，上游固定于 `bbb5daa4a7228d4660ca3471ab88571c879db0ec`。
 
+- 本机 Antigravity 使用 `codex-desktop` stdio MCP，启动 `apps/server/dist/codex-mcp.js` 并连接同一个共享 App Server。安装、回退和工具见 [Antigravity MCP](docs/antigravity-mcp.md)。测试请继续使用独立会话。
+
 - 2026-12-15 本机已使用共享 App Server，优先于下方早期记录。启动器按当前用户 Appx 版本校验并复制配套执行文件，8788 的预期进程路径为 `deploy/windows/private/desktop-runtime/<版本号>/app/resources/codex.exe`。首次切换等待桌面退出且会话空闲，或下次登录启动。检查实际进程与 `private/appserver.child.json`，不要按旧 WindowsApps 路径判定归属。请保留运行中版本的目录。
 
 - 2026-11-22，Desktop 26.1117.4957.0 的旧 `codex-ipc` 仍无法连接。公网历史读取已复核通过。手机发送的共享 App Server 方案已准备，尚待退出桌面后启用。使用 `artifacts/windows/activate-codexremote-20261122.cmd` 启用，然后点击原 ChatGPT 图标。同目录 `launch-codexremote-20261122.cmd` 可显式启动，`rollback-codexremote-20261122.cmd` 可回退。隔离联调验证了断线重连和 Bridge 重启后同一指令只执行一次。实际图标启动、手机发送、桌面同步和工具仍待验收。详见 `deploy/windows/SHARED-APP-SERVER.md`。
